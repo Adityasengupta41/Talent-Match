@@ -1,4 +1,5 @@
 import io
+import random
 import time
 from collections.abc import Callable
 from datetime import date
@@ -15,21 +16,29 @@ from docx.text.run import Run
 from lxml import etree
 
 from talentmatch.config import PROJECT_ROOT
+from talentmatch.core import health
 from talentmatch.core.extract import NoTextFound, extract_text
 from talentmatch.core.health import (
+    HEALTH_VERSION,
     HiddenText,
     Inspection,
     _clean,
+    compare_readings,
+    health_report,
     hidden_text_check,
     injection_check,
     inspect,
     listed_skills_check,
+    parse_confidence,
+    readability_checks,
     repeated_words_check,
 )
 from talentmatch.core.models import (
     CandidateProfile,
+    CheckStatus,
     EducationLevel,
     Evidence,
+    HealthCheck,
     PersonalInfo,
     Section,
     Skill,
@@ -632,3 +641,280 @@ def test_a_word_repeated_unusually_often(text: str, samples: list[str]) -> None:
     check = repeated_words_check(seen(text=text))
     assert (check.id, check.samples) == ("repeated_words", samples)
     assert check.status == ("warn" if samples else "ok")
+
+
+# --- Readability ---
+
+CV_LINES = [
+    "Asha Rao",
+    "asha@example.com, +91 98765 43210",
+    "Experience",
+    "Staff nurse, City Hospital, 2021 to 2024",
+    "Gave wound care to twenty patients a day and kept their records up to date",
+    "Trained three new nurses in triage and in the use of the ward software",
+    "Education",
+    "Bachelor of Nursing, Hill College, 2017 to 2021",
+    "Skills",
+    "Triage, wound care, patient records, life support",
+]
+LEFT = ["Contact", "asha@example.com", "+91 98765 43210", "Skills", "Triage", "Wound care"]
+LEFT += ["Records", "Life support", "Languages", "Hindi, Marathi"]
+RIGHT = ["Experience", "Staff nurse, City Hospital", "2021 to 2024", "Gave wound care to patients"]
+RIGHT += ["Trained three nurses", "Education", "Bachelor of Nursing", "Hill College, 2021"]
+
+
+def write_lines(page: pymupdf.Page, lines: list[str], x: float = 72, y: float = 90) -> None:
+    for number, line in enumerate(lines):
+        page.insert_text((x, y + 24 * number), line)
+
+
+def warnings(data: bytes, filename: str) -> dict[str, CheckStatus]:
+    checks = readability_checks(data, inspect(data, filename))
+    for check in checks:
+        assert (check.fix is None) == (check.status == "ok")
+    return {check.id: check.status for check in checks if check.status != "ok"}
+
+
+def confidence(data: bytes, filename: str) -> str:
+    return parse_confidence(readability_checks(data, inspect(data, filename)))
+
+
+def clean_pdf() -> bytes:
+    return make_pdf(lambda page: write_lines(page, CV_LINES), text="")
+
+
+def test_a_clean_cv_raises_nothing() -> None:
+    word = make_docx(lambda document: [document.add_paragraph(line) for line in CV_LINES])
+    for data, filename in ((clean_pdf(), "cv.pdf"), (word, "cv.docx")):
+        assert warnings(data, filename) == {}
+        assert confidence(data, filename) == "high"
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+@pytest.mark.parametrize("row_by_row", [False, True])
+def test_two_columns_are_found(row_by_row: bool, rotation: int) -> None:
+    def draw(page: pymupdf.Page) -> None:
+        page.insert_text((72, 60), "Asha Rao, staff nurse in Pune", fontsize=20)
+        if row_by_row:
+            for number in range(8):
+                write_lines(page, [LEFT[number]], 50, 100 + 24 * number)
+                write_lines(page, [RIGHT[number]], 300, 100 + 24 * number)
+        else:
+            write_lines(page, LEFT, 50, 100)
+            write_lines(page, RIGHT, 300, 100)
+        page.set_rotation(rotation)
+
+    data = make_pdf(draw, text="")
+    found = warnings(data, "cv.pdf")
+    assert found["two_columns"] == "warn"
+    if rotation == 0:
+        assert (found, confidence(data, "cv.pdf")) == ({"two_columns": "warn"}, "high")
+
+
+@pytest.mark.parametrize("dates", ["2021 to 2024", "Jan 2021 \u2013 Present", "06/2021 - 07/2024"])
+def test_dates_at_the_right_edge_are_not_a_column(dates: str) -> None:
+    def draw(page: pymupdf.Page) -> None:
+        write_lines(page, [line.partition(", 20")[0] for line in CV_LINES])
+        for number in (0, 3, 7, 9):
+            page.insert_text((470, 90 + 24 * number), dates)
+
+    assert warnings(make_pdf(draw, text=""), "cv.pdf") == {}
+
+
+def test_only_dates_are_left_out_of_a_column() -> None:
+    for word in ("2021", "06/2021", "Sept.", "March", "(May", "Present", "\u2013"):
+        assert health.DATE_WORD.fullmatch(word), word
+    for word in ("Marketing", "Mayor", "Decor", "Tools", "Pune,", "B2B"):
+        assert not health.DATE_WORD.fullmatch(word), word
+
+
+def test_skills_inside_an_image_are_suspected() -> None:
+    def draw(page: pymupdf.Page) -> None:
+        write_lines(page, CV_LINES[:-1])
+        page.insert_image(pymupdf.Rect(72, 350, 523, 750), pixmap=picture(), keep_proportion=False)
+
+    assert warnings(make_pdf(draw, text=""), "cv.pdf") == {"text_in_images": "warn"}
+
+
+def test_a_photo_is_not_suspected() -> None:
+    def draw(page: pymupdf.Page) -> None:
+        write_lines(page, CV_LINES)
+        page.insert_image(pymupdf.Rect(450, 60, 550, 190), pixmap=picture())
+
+    assert warnings(make_pdf(draw, text=""), "cv.pdf") == {}
+
+
+@pytest.mark.parametrize("y", [30, 825])
+def test_contact_only_in_the_pdf_margin(y: int) -> None:
+    def draw(page: pymupdf.Page, also_in_body: bool) -> None:
+        page.insert_text((72, y), "asha@example.com | +91 98765-43210")
+        write_lines(page, CV_LINES if also_in_body else [CV_LINES[0], *CV_LINES[2:]])
+
+    data = make_pdf(lambda page: draw(page, also_in_body=False), text="")
+    check = next(c for c in readability_checks(data, inspect(data, "cv.pdf")) if c.samples)
+    assert (check.id, check.status) == ("contact_in_header_only", "warn")
+    assert check.samples == ["asha@example.com", "+91 98765-43210"]
+    data = make_pdf(lambda page: draw(page, also_in_body=True), text="")
+    assert warnings(data, "cv.pdf") == {}
+
+
+def test_contact_only_in_the_word_header() -> None:
+    def build(document: Document, also_in_body: bool) -> None:
+        document.sections[0].header.paragraphs[0].text = CV_LINES[1]
+        for line in CV_LINES if also_in_body else CV_LINES[2:]:
+            document.add_paragraph(line)
+
+    data = make_docx(lambda document: build(document, also_in_body=False))
+    assert warnings(data, "cv.docx") == {"contact_in_header_only": "warn"}
+    data = make_docx(lambda document: build(document, also_in_body=True))
+    assert warnings(data, "cv.docx") == {}
+
+
+def test_a_cv_without_years() -> None:
+    lines = [line.partition(", 20")[0] for line in CV_LINES]
+    data = make_pdf(lambda page: write_lines(page, lines), text="")
+    assert warnings(data, "cv.pdf") == {"no_dates": "warn"}
+
+
+@pytest.mark.parametrize(
+    ("line", "is_usual"),
+    [
+        ("WORK EXPERIENCE", True),
+        ("Education & Training", True),
+        ("Skills: Python, SQL, and three more tools", True),
+        ("Key projects", True),
+        ("Skills | Python", True),
+        ("Where I have been", False),
+        ("Gained experience on a busy ward in Pune", False),
+        ("5 years experience", False),
+    ],
+)
+def test_usual_headings(line: str, is_usual: bool) -> None:
+    checks = {check.id: check.status for check in readability_checks(b"", docx_seen(line))}
+    assert checks["unusual_headings"] == ("ok" if is_usual else "warn")
+
+
+def docx_seen(text: str) -> Inspection:
+    return Inspection(text, [], None, "docx", body_text=text)
+
+
+@pytest.mark.parametrize("letter", ["\ufffd", "\ue123"])
+def test_garbled_text_fails_but_a_few_icons_do_not(letter: str) -> None:
+    for count, status in ((3, "ok"), (20, "fail")):
+        checks = readability_checks(b"", docx_seen("Skills 2024 " + "a" * 100 + letter * count))
+        assert {check.id: check.status for check in checks}["garbled_text"] == status
+    assert parse_confidence(checks) == "low"
+
+
+def test_a_word_file_laid_out_as_a_table() -> None:
+    def build(document: Document) -> None:
+        cells = document.add_table(len(CV_LINES), 1).columns[0].cells
+        for cell, line in zip(cells, CV_LINES, strict=True):
+            cell.text = line
+
+    assert warnings(make_docx(build), "cv.docx") == {"tables_hold_content": "warn"}
+
+
+def letters_in_random_order(page: pymupdf.Page) -> None:
+    letters = [
+        ((72 + 7 * column, 90 + 24 * row), letter)
+        for row, line in enumerate(CV_LINES)
+        for column, letter in enumerate(line)
+    ]
+    random.Random(1).shuffle(letters)
+    for place, letter in letters:
+        page.insert_text(place, letter)
+
+
+def test_a_file_that_two_readers_read_differently() -> None:
+    data = make_pdf(letters_in_random_order, text="")
+    assert warnings(data, "cv.pdf")["parsers_disagree"] in ("warn", "fail")
+    assert confidence(data, "cv.pdf") == "low"
+
+
+def test_a_file_the_second_reader_cannot_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(stream: io.BytesIO) -> None:
+        raise KeyError("/Font")
+
+    monkeypatch.setattr(health.pypdf, "PdfReader", fail)
+    assert warnings(clean_pdf(), "cv.pdf") == {"parsers_disagree": "fail"}
+
+
+def test_hidden_text_does_not_make_the_readers_disagree() -> None:
+    def draw(page: pymupdf.Page) -> None:
+        write_lines(page, CV_LINES)
+        write_lines(page, [words(60)], y=500)
+        page.insert_text((72, 600), words(300).replace(" ", "\n", 5), color=WHITE)
+
+    assert "parsers_disagree" not in warnings(make_pdf(draw, text=""), "cv.pdf")
+
+
+@pytest.mark.parametrize(
+    ("second", "status"),
+    [
+        (words(100), "ok"),
+        (words(100).upper(), "ok"),
+        (words(80), "warn"),  # a fifth of the words is missing
+        (words(50), "fail"),
+        (" ".join(words(100).split()[40:] + words(100).split()[:40]), "warn"),
+        (" ".join(reversed(words(100).split())), "fail"),
+        ("", "fail"),
+    ],
+)
+def test_two_readings_are_compared_by_words_and_order(second: str, status: str) -> None:
+    assert compare_readings(words(100), second) == status
+
+
+def test_joined_letters_are_not_a_disagreement() -> None:
+    assert compare_readings("\ufb01nance o\ufb03ce", "finance office") == "ok"
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        ({}, "high"),
+        ({"no_dates": "warn"}, "high"),
+        ({"no_dates": "warn", "two_columns": "warn"}, "medium"),
+        ({"no_dates": "warn", "two_columns": "warn", "text_in_images": "warn"}, "medium"),
+        ({"parsers_disagree": "warn"}, "low"),
+        ({"parsers_disagree": "fail"}, "low"),
+        ({"garbled_text": "fail"}, "low"),
+        ({"no_dates": "ok", "garbled_text": "ok"}, "high"),
+    ],
+)
+def test_parse_confidence(statuses: dict[str, CheckStatus], expected: str) -> None:
+    checks = [
+        HealthCheck(id=name, status=status, title="", detail="", fix=None, samples=[])
+        for name, status in statuses.items()
+    ]
+    assert parse_confidence(checks) == expected
+
+
+# --- The whole report ---
+
+
+def test_gaming_is_flagged_but_does_not_lower_the_confidence() -> None:
+    def draw(page: pymupdf.Page) -> None:
+        write_lines(page, CV_LINES)
+        page.insert_text((72, 500), SECRET, color=WHITE)
+
+    data = make_pdf(draw, text="")
+    report = health_report(data, inspect(data, "cv.pdf"), profile(listed=25, demonstrated=0))
+    flagged = {check.id for check in report.checks if check.status != "ok"}
+    assert flagged == {"hidden_text", "prompt_injection", "listed_skills"}
+    assert (report.hidden_text_removed, report.injection_suspected) == (True, True)
+    assert (report.version, report.parse_confidence) == (HEALTH_VERSION, "high")
+
+
+def test_the_report_of_a_clean_cv() -> None:
+    data = clean_pdf()
+    report = health_report(data, inspect(data, "cv.pdf"), profile(listed=3, demonstrated=5))
+    assert {check.status for check in report.checks} == {"ok"}
+    assert len({check.id for check in report.checks}) == len(report.checks) == 11
+    assert (report.hidden_text_removed, report.injection_suspected) == (False, False)
+    assert report.parse_confidence == "high"
+
+
+@pytest.mark.parametrize("path", sorted(RESUMES.iterdir()), ids=lambda path: path.name)
+def test_the_sample_resumes_are_trusted(path: Path) -> None:
+    assert confidence(path.read_bytes(), path.name) == "high"

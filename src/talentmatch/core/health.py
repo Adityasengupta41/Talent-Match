@@ -4,6 +4,7 @@ Everything here is decided by code, so it costs no LLM call. Hidden text never l
 as resume text: it is only reported.
 """
 
+import difflib
 import io
 import re
 import threading
@@ -12,7 +13,7 @@ import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import groupby, islice
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +21,7 @@ from typing import Any, Literal
 import docx
 import numpy as np
 import pymupdf
+import pypdf
 from docx.document import Document
 from docx.opc.exceptions import OpcError
 from docx.oxml.ns import qn
@@ -27,8 +29,15 @@ from docx.oxml.xmlchemy import BaseOxmlElement
 from docx.section import _Footer, _Header
 from docx.table import Table, _Cell
 from lxml.etree import LxmlError
+from pypdf.errors import PyPdfError
 
-from talentmatch.core.models import CandidateProfile, HealthCheck
+from talentmatch.core.models import (
+    CandidateProfile,
+    CheckStatus,
+    HealthCheck,
+    HealthReport,
+    ParseConfidence,
+)
 from talentmatch.core.scoring import is_demonstrated
 
 FileType = Literal["pdf", "docx"]
@@ -50,6 +59,23 @@ class HealthConfig:
     repeated_word_share: float = 0.06  # of all words, so that a long CV may repeat its field's name
     many_listed_skills: int = 20
     few_demonstrated_skills: int = 3
+    # Two readers agree on 0.99 or more of an ordinary PDF, in words and in their order.
+    compared_pages: int = 10
+    compared_words: int = 300
+    word_overlap_warn: float = 0.85
+    word_overlap_fail: float = 0.6
+    word_order_warn: float = 0.75
+    word_order_fail: float = 0.4
+    # Of the page's words, dates left out: many one-column CVs put those at the right edge.
+    column_word_share: float = 0.15
+    column_crossing_share: float = 0.3  # of the words, such as a name across the whole page
+    column_height_share: float = 0.5  # of the text's height, with text on both sides
+    image_share: float = 0.2  # of the page: far more than a photo or a logo
+    image_page_max_words: int = 150
+    margin_share: float = 0.06  # of the page height, at the top and at the bottom
+    garbled_share: float = 0.05  # of the characters; icon fonts and bullets stay far below
+    table_word_share: float = 0.5
+    medium_from_warnings: int = 2
     max_samples: int = 3
     sample_characters: int = 120
 
@@ -87,6 +113,21 @@ DOCX_ERRORS = (
     ValueError,
     RuntimeError,
     EOFError,
+)
+
+# pypdf promises PyPdfError, but broken fonts and objects in the wild raise all of these.
+PYPDF_ERRORS = (
+    PyPdfError,
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    ArithmeticError,
+    RuntimeError,
+    AssertionError,
+    NotImplementedError,
+    OSError,
+    zlib.error,
 )
 
 REASONS: dict[HiddenReason, str] = {
@@ -156,6 +197,23 @@ COMMON_WORDS = frozenset(
     )
 )
 
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]*\w")
+PHONE = re.compile(r"(?<![\w.])\+?\(?\d(?:[ ().-]{0,2}\d){9,12}(?!\w)")
+YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+DATE_WORD = re.compile(
+    r"\W*(?:[\d/.-]+|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|to|present|current|now|expected)?\W*",
+    re.IGNORECASE,
+)
+HEADING_MAX_WORDS = 4
+HEADING = re.compile(
+    r"\b(?:experience|employment|work history|career history|internships?|education|academics?"
+    r"|academic background|qualifications?|skills|competenc(?:y|ies)|expertise|projects?"
+    r"|certifications?|certificates?|licen[cs]es?|courses|training|summary|profile|objective"
+    r"|about me|achievements)\b",
+    re.IGNORECASE,
+)
+
 # MuPDF must not run in two threads at once, and Streamlit serves each visitor in its own thread.
 _pdf_lock = threading.Lock()
 
@@ -187,11 +245,31 @@ class HiddenText:
 
 
 @dataclass(frozen=True)
+class TextLine:
+    """A visible line and where it stands on the page as shown."""
+
+    text: str
+    box: pymupdf.Rect
+
+
+@dataclass(frozen=True)
+class PageLayout:
+    height: float
+    lines: list[TextLine]
+    image_share: float  # how much of the page pictures cover, from 0 to 1
+    all_text: str  # hidden text too, because another reader would return it
+
+
+@dataclass(frozen=True)
 class Inspection:
     text: str  # only what a person can see
     hidden: list[HiddenText]
     page_count: int | None  # None for DOCX, which does not store its page count
     file_type: FileType
+    pages: list[PageLayout] = field(default_factory=list)  # PDF only
+    margin_text: str = ""  # PDF: the top and bottom edge. DOCX: headers and footers
+    body_text: str = ""  # everything else that is visible
+    table_share: float = 0.0  # DOCX only: how many of the body's words stand in tables
 
 
 @dataclass(frozen=True)
@@ -209,6 +287,235 @@ def inspect(data: bytes, filename: str) -> Inspection:
     if file_type == "pdf":
         return _read_pdf(data)
     return _read_docx(data)
+
+
+def health_report(data: bytes, inspection: Inspection, profile: CandidateProfile) -> HealthReport:
+    """Report on a file. `inspection` must come from the same `data`."""
+    hidden = hidden_text_check(inspection)
+    injection = injection_check(inspection)
+    gaming = [hidden, injection, repeated_words_check(inspection), listed_skills_check(profile)]
+    readability = readability_checks(data, inspection)
+    return HealthReport(
+        version=HEALTH_VERSION,
+        checks=[*gaming, *readability],
+        hidden_text_removed=hidden.status != "ok",
+        injection_suspected=injection.status != "ok",
+        parse_confidence=parse_confidence(readability),
+    )
+
+
+def parse_confidence(readability: Iterable[HealthCheck]) -> ParseConfidence:
+    """Say how far the parse can be trusted. Gaming checks stay out: they say nothing about it."""
+    status = {check.id: check.status for check in readability}
+    if "fail" in status.values() or status.get("parsers_disagree") == "warn":
+        return "low"
+    warnings = sum(1 for value in status.values() if value == "warn")
+    return "medium" if warnings >= CONFIG.medium_from_warnings else "high"
+
+
+def readability_checks(data: bytes, inspection: Inspection) -> list[HealthCheck]:
+    """Look for what makes a CV hard to read for any parser. Flags only, never a score."""
+    if inspection.file_type == "pdf":
+        by_type = [
+            _parsers_disagree(data, inspection),
+            _two_columns(inspection),
+            _text_in_images(inspection),
+        ]
+    else:
+        by_type = [_tables_hold_content(inspection)]
+    return [
+        *by_type,
+        _contact_in_header_only(inspection),
+        _unusual_headings(inspection),
+        _no_dates(inspection),
+        _garbled_text(inspection),
+    ]
+
+
+def _parsers_disagree(data: bytes, inspection: Inspection) -> HealthCheck:
+    first = " ".join(page.all_text for page in inspection.pages[: CONFIG.compared_pages])
+    second = _second_reading(data)
+    status = "fail" if second is None else compare_readings(first, second)
+    if status == "ok":
+        return _ok("parsers_disagree", "Reads the same everywhere", "Two PDF readers agree.")
+    return HealthCheck(
+        id="parsers_disagree",
+        status=status,
+        title="PDF readers disagree about this file",
+        detail="Two PDF readers get different text from this file, so a system may misread it.",
+        fix="Export the CV as a PDF again from your word processor, with standard fonts.",
+        samples=[],
+    )
+
+
+def _second_reading(data: bytes) -> str | None:
+    """Read the PDF with pypdf, which shares no code with MuPDF. None if it cannot."""
+    try:
+        pages = pypdf.PdfReader(io.BytesIO(data)).pages
+        return " ".join(page.extract_text() for page in islice(pages, CONFIG.compared_pages))
+    except PYPDF_ERRORS:
+        return None
+
+
+def compare_readings(first: str, second: str) -> CheckStatus:
+    one, two = _words(first), _words(second)
+    overlap = len(set(one) & set(two)) / max(len(set(one) | set(two)), 1)
+    count = CONFIG.compared_words
+    # Without autojunk, difflib would ignore common words in longer texts.
+    order = difflib.SequenceMatcher(None, one[:count], two[:count], autojunk=False).ratio()
+    if overlap < CONFIG.word_overlap_fail or order < CONFIG.word_order_fail:
+        return "fail"
+    if overlap < CONFIG.word_overlap_warn or order < CONFIG.word_order_warn:
+        return "warn"
+    return "ok"
+
+
+def _words(text: str) -> list[str]:
+    """Split into words, with joined letters such as "ﬁ" taken apart."""
+    return re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _two_columns(inspection: Inspection) -> HealthCheck:
+    if not any(map(_has_two_columns, inspection.pages)):
+        return _ok("two_columns", "One column", "The text runs in a single column.")
+    return HealthCheck(
+        id="two_columns",
+        status="warn",
+        title="Two columns",
+        detail="The CV has two columns. Some systems read across both columns.",
+        fix="Use one column, with the sections under each other.",
+        samples=[],
+    )
+
+
+def _has_two_columns(page: PageLayout) -> bool:
+    """Look for a vertical line with enough text on both sides, side by side, and little across."""
+    sizes = [
+        (line.box, sum(1 for word in line.text.split() if not DATE_WORD.fullmatch(word)))
+        for line in page.lines
+    ]
+    total = sum(words for _, words in sizes)
+    if not total:
+        return False
+    height = max(box.y1 for box, _ in sizes) - min(box.y0 for box, _ in sizes)
+    # Every line of a column starts at nearly the same place, so its left edge is a common one.
+    starts = Counter(round(box.x0) for box, _ in sizes).most_common(10)
+    for split, _ in starts:
+        left = [(box, words) for box, words in sizes if box.x1 <= split + 1]
+        right = [(box, words) for box, words in sizes if box.x0 >= split - 1]
+        if not left or not right:
+            continue
+        shares = [sum(words for _, words in side) / total for side in (left, right)]
+        top = max(min(box.y0 for box, _ in side) for side in (left, right))
+        bottom = min(max(box.y1 for box, _ in side) for side in (left, right))
+        if (
+            min(shares) >= CONFIG.column_word_share
+            and 1 - sum(shares) <= CONFIG.column_crossing_share
+            and bottom - top >= CONFIG.column_height_share * height
+        ):
+            return True
+    return False
+
+
+def _text_in_images(inspection: Inspection) -> HealthCheck:
+    def is_mostly_image(page: PageLayout) -> bool:
+        words = sum(len(line.text.split()) for line in page.lines)
+        return page.image_share >= CONFIG.image_share and words < CONFIG.image_page_max_words
+
+    if not any(map(is_mostly_image, inspection.pages)):
+        return _ok("text_in_images", "No text in images", "The CV does not rely on images.")
+    return HealthCheck(
+        id="text_in_images",
+        status="warn",
+        title="Text may be inside images",
+        detail="Images cover much of a page with little text. Words inside images can't be read.",
+        fix="Type the words that are inside images as normal text.",
+        samples=[],
+    )
+
+
+def _contact_in_header_only(inspection: Inspection) -> HealthCheck:
+    only_in_margin = [
+        found[0]
+        for pattern in (EMAIL, PHONE)
+        if (found := pattern.findall(inspection.margin_text))
+        and not pattern.search(inspection.body_text)
+    ]
+    if not only_in_margin:
+        return _ok(
+            "contact_in_header_only", "Contact details are safe", "None is only in the header."
+        )
+    return HealthCheck(
+        id="contact_in_header_only",
+        status="warn",
+        title="Contact details only in the header or footer",
+        detail="Many systems skip headers and footers, so they may not find how to reach you.",
+        fix="Put your email and phone number in the main text, under your name.",
+        samples=_samples(only_in_margin),
+    )
+
+
+def _unusual_headings(inspection: Inspection) -> HealthCheck:
+    parts = (part for line in inspection.text.splitlines() for part in line.split("|"))
+    if any(map(_is_usual_heading, parts)):
+        return _ok("unusual_headings", "Usual headings", "The sections have names systems know.")
+    return HealthCheck(
+        id="unusual_headings",
+        status="warn",
+        title="No usual section headings",
+        detail="None of the usual headings, such as Experience, Education or Skills, was found.",
+        fix="Name your sections Experience, Education, Skills and Projects.",
+        samples=[],
+    )
+
+
+def _is_usual_heading(line: str) -> bool:
+    """Accept "Work Experience" and "Skills: Python, SQL", but not a sentence."""
+    heading = line.partition(":")[0]
+    is_short = len(heading.split()) <= HEADING_MAX_WORDS and not re.search(r"[\d.]", heading)
+    return is_short and HEADING.search(heading) is not None
+
+
+def _no_dates(inspection: Inspection) -> HealthCheck:
+    if YEAR.search(inspection.text):
+        return _ok("no_dates", "Dates found", "The CV gives years.")
+    return HealthCheck(
+        id="no_dates",
+        status="warn",
+        title="No dates",
+        detail="No year was found, so experience and education can't be placed in time.",
+        fix='Add dates to jobs and studies, for example "Expected 2028".',
+        samples=[],
+    )
+
+
+def _garbled_text(inspection: Inspection) -> HealthCheck:
+    characters = [c for c in inspection.text if not c.isspace()]
+    # Private-use characters mean something only in the font of this one file.
+    garbled = sum(1 for c in characters if c == "\ufffd" or unicodedata.category(c) == "Co")
+    if garbled <= CONFIG.garbled_share * len(characters):
+        return _ok("garbled_text", "Letters are readable", "The characters are standard.")
+    return HealthCheck(
+        id="garbled_text",
+        status="fail",
+        title="Garbled text",
+        detail="Many characters in this file turn into nonsense when a system reads them.",
+        fix="Use a standard font such as Arial or Calibri and export the file again.",
+        samples=[],
+    )
+
+
+def _tables_hold_content(inspection: Inspection) -> HealthCheck:
+    if inspection.table_share <= CONFIG.table_word_share:
+        return _ok("tables_hold_content", "Little text in tables", "Most text is outside tables.")
+    return HealthCheck(
+        id="tables_hold_content",
+        status="warn",
+        title="Most of the text is in tables",
+        detail="Some systems skip tables or mix up their cells.",
+        fix="Write the main sections as normal paragraphs and lists.",
+        samples=[],
+    )
 
 
 def hidden_text_check(inspection: Inspection) -> HealthCheck:
@@ -347,26 +654,41 @@ def _clean(text: str) -> str:
 def _read_pdf(data: bytes) -> Inspection:
     texts: list[str] = []
     hidden: list[HiddenText] = []
+    pages: list[PageLayout] = []
     try:
         with _pdf_lock, pymupdf.open(stream=data, filetype="pdf") as document:
             if document.needs_pass:
                 raise CorruptFile("This PDF is password-protected. Remove the password first.")
             for page in document:
-                text, pieces = _read_page(page)
+                text, pieces, layout = _read_page(page)
                 texts.append(text)
                 hidden += _join(pieces)
+                pages.append(layout)
             # MuPDF repairs broken files silently. One left without text is damaged, not a scan.
             if document.is_repaired and not hidden and not "".join(texts).strip():
                 raise CorruptFile("This PDF is damaged and its text cannot be read.")
     except PDF_ERRORS as error:
         raise CorruptFile("This PDF is damaged and cannot be opened.") from error
-    return Inspection(_clean("\n".join(texts)), hidden, len(texts), "pdf")
+    margin, body = _split_margins(pages)
+    text = _clean("\n".join(texts))
+    return Inspection(text, hidden, len(pages), "pdf", pages, margin, body)
 
 
-def _read_page(page: pymupdf.Page) -> tuple[str, list[_Piece]]:
+def _split_margins(pages: Iterable[PageLayout]) -> tuple[str, str]:
+    """Separate the lines at the very top and bottom, where headers and footers stand."""
+    margin, body = [], []
+    for page in pages:
+        depth = CONFIG.margin_share * page.height
+        for line in page.lines:
+            is_edge = line.box.y1 <= depth or line.box.y0 >= page.height - depth
+            (margin if is_edge else body).append(line.text)
+    return "\n".join(margin), "\n".join(body)
+
+
+def _read_page(page: pymupdf.Page) -> tuple[str, list[_Piece], PageLayout]:
     """Return the visible text, laid out as MuPDF's own plain text, and the hidden pieces."""
     backdrop = _Backdrop(page)
-    lines: list[str] = []
+    lines: list[TextLine] = []
     pieces: list[_Piece] = []
     for number, line in enumerate(_pdf_lines(page)):
         kept = ""
@@ -379,8 +701,16 @@ def _read_page(page: pymupdf.Page) -> tuple[str, list[_Piece]]:
             else:
                 kept += span["text"]
         if kept.strip() or not removed:
-            lines.append(kept)
-    return "".join(f"{line}\n" for line in lines), [*pieces, *_off_page(page)]
+            lines.append(TextLine(kept, pymupdf.Rect(line["bbox"]) * page.rotation_matrix))
+    everything = _pdf_lines(page, whole_canvas=True)
+    layout = PageLayout(
+        height=page.rect.height,
+        lines=[line for line in lines if _has_words(line.text)],
+        image_share=backdrop.image_share(),
+        all_text="\n".join("".join(s["text"] for s in line["spans"]) for line in everything),
+    )
+    text = "".join(f"{line.text}\n" for line in lines)
+    return text, [*pieces, *_off_page(everything, _page_area(page))], layout
 
 
 def _pdf_lines(page: pymupdf.Page, whole_canvas: bool = False) -> list[dict[str, Any]]:
@@ -390,10 +720,9 @@ def _pdf_lines(page: pymupdf.Page, whole_canvas: bool = False) -> list[dict[str,
     return [line for block in blocks for line in block.get("lines", [])]
 
 
-def _off_page(page: pymupdf.Page) -> Iterator[_Piece]:
+def _off_page(lines: Iterable[dict[str, Any]], area: pymupdf.Rect) -> Iterator[_Piece]:
     """MuPDF leaves this text out of the normal reading, so it is only looked up to report it."""
-    area = _page_area(page)
-    for number, line in enumerate(_pdf_lines(page, whole_canvas=True)):
+    for number, line in enumerate(lines):
         for span in line["spans"]:
             if _has_words(span["text"]) and (pymupdf.Rect(span["bbox"]) & area).is_empty:
                 yield _Piece(span["text"], "off_page", number)
@@ -409,7 +738,8 @@ def _pdf_hidden_reason(span: dict[str, Any], backdrop: "_Backdrop") -> HiddenRea
     if not span["char_flags"] & PDF_DRAWN:
         # MuPDF draws some Type 3 letters as pictures and then calls their text undrawn.
         is_drawn = span["font"].startswith("Type3") and not backdrop.is_blank(box)
-        return None if is_drawn or backdrop.is_scan() else "invisible"
+        is_scan = backdrop.image_share() >= CONFIG.scan_image_share
+        return None if is_drawn or is_scan else "invisible"
     is_white = min(pymupdf.sRGB_to_rgb(span["color"])) >= CONFIG.near_white
     if is_white and not backdrop.is_dark_behind(box):
         return "white"
@@ -417,21 +747,21 @@ def _pdf_hidden_reason(span: dict[str, Any], backdrop: "_Backdrop") -> HiddenRea
 
 
 class _Backdrop:
-    """What lies behind the text of one page. Worked out only if some text needs it."""
+    """What lies behind the text of one page. It is drawn only if some text needs that."""
 
     def __init__(self, page: pymupdf.Page) -> None:
         self._page = page
-        self._is_scan: bool | None = None
+        self._image_share: float | None = None
         self._pixels: np.ndarray | None = None
         self._scale = min(1.0, CONFIG.render_max_side / max(page.rect.width, page.rect.height, 1))
 
-    def is_scan(self) -> bool:
-        if self._is_scan is None:
+    def image_share(self) -> float:
+        if self._image_share is None:
             area = _page_area(self._page)
             images = [pymupdf.Rect(i["bbox"]) & area for i in self._page.get_image_info()]
             covered = sum(abs(image) for image in images if not image.is_empty)
-            self._is_scan = covered >= CONFIG.scan_image_share * abs(area)
-        return self._is_scan
+            self._image_share = min(covered / max(abs(area), 1), 1.0)
+        return self._image_share
 
     def is_dark_behind(self, box: pymupdf.Rect) -> bool:
         around = self._drawn(box)
@@ -469,12 +799,16 @@ def _read_docx(data: bytes) -> Inspection:
         shown, unused = _headers_and_footers(document)
         pieces = _take_hidden_runs(document, [document.element, *(p.part.element for p in shown)])
         _unwrap_containers(document.element.body)
-        lines = [*_blocks(document), "", *_distinct_lines(shown)]
+        body = "\n".join(_blocks(document))
+        margin = "\n".join(_distinct_lines(shown))
+        in_tables = " ".join(text for table in document.tables for text in _table_rows(table))
+        table_share = len(_words(in_tables)) / max(len(_words(body)), 1)
         hidden = _join(pieces)
         hidden += [HiddenText(line, "unused_header") for line in _distinct_lines(unused) if line]
     except DOCX_ERRORS as error:
         raise CorruptFile("This Word file is damaged and cannot be opened.") from error
-    return Inspection(_clean("\n".join(lines)), hidden, None, "docx")
+    text = _clean(f"{body}\n\n{margin}")
+    return Inspection(text, hidden, None, "docx", [], margin, body, table_share)
 
 
 def _headers_and_footers(

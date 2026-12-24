@@ -151,6 +151,7 @@ class MatchResult(BaseModel):
 
 
 CheckStatus = Literal["ok", "warn", "fail"]
+ParseConfidence = Literal["high", "medium", "low"]
 
 
 class HealthCheck(BaseModel):
@@ -167,4 +168,4 @@ class HealthReport(BaseModel):
     checks: list[HealthCheck]
     hidden_text_removed: bool
     injection_suspected: bool
-    parse_confidence: Literal["high", "medium", "low"]
+    parse_confidence: ParseConfidence
