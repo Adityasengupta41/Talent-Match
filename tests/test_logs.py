@@ -90,7 +90,7 @@ def test_a_run_of_the_pipeline_logs_no_personal_details(
     row |= {"file_path": "user/cv.pdf", "file_hash": hashlib.sha256(data).hexdigest()}
     db.tables["resumes"].append(row | {"raw_text": None, "parsed": None, "embedding": None})
     weights = {"skills": 0.5, "experience": 0.3, "education": 0.2}
-    job = {"id": "j1", "is_open": True, "weights": weights}
+    job = {"id": "j1", "is_open": True, "blind_mode": False, "weights": weights}
     job |= {"rubric": rubric(["triage", "suturing"])}
     # A second, unreadable job makes the repository log a warning.
     db.tables["jobs"] += [job, job | {"id": "j2", "rubric": {"title": NAME}}]

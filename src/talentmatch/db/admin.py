@@ -31,6 +31,7 @@ RESUME_BUCKET = "resumes"
 TIMEOUT_SECONDS = 20
 USERS_PER_PAGE = 100
 PARSED_COLUMNS = "id, parsed, health"
+JOB_COLUMNS = "id, rubric, weights, blind_mode"
 
 
 @dataclass(frozen=True)
@@ -55,10 +56,12 @@ class ScorableJob:
     id: str
     rubric: JobRubric
     weights: Weights
+    blind_mode: bool
 
 
 @dataclass(frozen=True)
 class StoredMatch:
+    id: str
     resume_id: str
     job_id: str
     score: float
@@ -235,12 +238,12 @@ class AdminRepo:
 
     def job(self, job_id: str) -> ScorableJob | None:
         """Return the job if it exists and has a rubric."""
-        query = self._client.table("jobs").select("id, rubric, weights").eq("id", job_id)
+        query = self._client.table("jobs").select(JOB_COLUMNS).eq("id", job_id)
         return next(iter(_scorable_jobs(query)), None)
 
     def open_jobs(self) -> list[ScorableJob]:
         """Return the open jobs that have a rubric."""
-        query = self._client.table("jobs").select("id, rubric, weights").eq("is_open", True)
+        query = self._client.table("jobs").select(JOB_COLUMNS).eq("is_open", True)
         return _scorable_jobs(query)
 
     def job_matches(self, job_id: str) -> list[StoredMatch]:
@@ -260,7 +263,7 @@ class AdminRepo:
         rows = _run(
             self._client.table("matches")
             .select(
-                "resume_id, job_id, score, verdict, tip, updated_at, "
+                "id, resume_id, job_id, score, verdict, tip, updated_at, "
                 "inputs_hash:breakdown->>inputs_hash"
             )
             .eq(column, value)
@@ -303,7 +306,7 @@ def _scorable_jobs(query: Any) -> list[ScorableJob]:
         rubric = _read(JobRubric, row["rubric"], row["id"])
         weights = _read(Weights, row["weights"], row["id"])
         if rubric and weights:
-            jobs.append(ScorableJob(row["id"], rubric, weights))
+            jobs.append(ScorableJob(row["id"], rubric, weights, row["blind_mode"]))
     return jobs
 
 

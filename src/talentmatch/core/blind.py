@@ -7,8 +7,9 @@ profile stays in the database, where a determined recruiter could still read it.
 
 import hashlib
 import re
+from collections.abc import Iterable
 
-from talentmatch.core.models import CandidateProfile, Evidence, PersonalInfo, Skill
+from talentmatch.core.models import CandidateProfile, Evidence, MatchedSkill, PersonalInfo, Skill
 from talentmatch.core.scoring import is_list_quote
 
 HIDDEN = "[hidden]"
@@ -68,6 +69,19 @@ def redact_profile(profile: CandidateProfile) -> CandidateProfile:
             "summary": scrub(profile.summary, personal),
         },
     )
+
+
+def redact_matched(matched: Iterable[MatchedSkill], personal: PersonalInfo) -> list[MatchedSkill]:
+    """Return copies for showing. The job's own skill names stay as they are."""
+    return [
+        match.model_copy(
+            update={
+                "matched_to": scrub(match.matched_to, personal),
+                "quote": scrub(match.quote, personal),
+            }
+        )
+        for match in matched
+    ]
 
 
 def scrub(text: str, personal: PersonalInfo) -> str:

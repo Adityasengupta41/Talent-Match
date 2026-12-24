@@ -509,7 +509,11 @@ def test_the_hash_changes_with_every_input(monkeypatch: pytest.MonkeyPatch) -> N
     first = inputs_hash(person, job, Weights())
     assert first == inputs_hash(person.model_copy(deep=True), job, Weights())
     assert first == score(person, job, Weights(), EMBEDDER).inputs_hash
+    assert first == inputs_hash(person, job, Weights(), blind_mode=False)
+    blind = inputs_hash(person, job, Weights(), blind_mode=True)
+    assert blind == score(person, job, Weights(), EMBEDDER, blind_mode=True).inputs_hash
     others = [
+        blind,
         inputs_hash(person, job, Weights(skills=0.6, experience=0.2)),
         inputs_hash(profile(skill("simple sums")), job, Weights()),
         inputs_hash(person, rubric(["simple sums"]), Weights()),
@@ -517,4 +521,4 @@ def test_the_hash_changes_with_every_input(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     monkeypatch.setattr(scoring, "SCORING_VERSION", "test")
     others.append(inputs_hash(person, job, Weights()))
-    assert len({first, *others}) == 6
+    assert len({first, *others}) == 7

@@ -74,9 +74,13 @@ VENDORS = frozenset(["adobe", "microsoft", "ms", "google", "amazon", "apache", "
 
 
 def score(
-    profile: CandidateProfile, rubric: JobRubric, weights: Weights, embedder: Embedder
+    profile: CandidateProfile,
+    rubric: JobRubric,
+    weights: Weights,
+    embedder: Embedder,
+    blind_mode: bool = False,
 ) -> MatchResult:
-    """Score one resume against one job."""
+    """Score one resume against one job. `blind_mode` changes the inputs hash and no number."""
     wanted = rubric.must_have_skills + rubric.nice_to_have_skills
     proven = [skill for skill in profile.skills if not skill.learning]
     learning = [skill for skill in profile.skills if skill.learning]
@@ -110,7 +114,7 @@ def score(
         learning_overlap=[s for s in wanted if s in learning_matches and s not in matches],
         job_lists_no_skills=not wanted,
         education_in_progress=profile.education_in_progress,
-        inputs_hash=inputs_hash(profile, rubric, weights),
+        inputs_hash=inputs_hash(profile, rubric, weights, blind_mode),
     )
 
 
@@ -120,11 +124,15 @@ def label_for(total: float) -> Label:
     return "Stretch" if total >= CONFIG.stretch_from else "Skip"
 
 
-def inputs_hash(profile: CandidateProfile, rubric: JobRubric, weights: Weights) -> str:
-    """Identify everything a result depends on, so unchanged pairs can be skipped."""
+def inputs_hash(
+    profile: CandidateProfile, rubric: JobRubric, weights: Weights, blind_mode: bool = False
+) -> str:
+    """Identify everything a result and its verdict depend on, so unchanged pairs can be skipped."""
     inputs = [
         SCORING_VERSION,
         *(part.model_dump(mode="json") for part in (profile, rubric, weights)),
+        # Only when it is on, or the matches of every other job would be written again.
+        *(["blind"] if blind_mode else []),
     ]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 

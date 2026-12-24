@@ -127,10 +127,14 @@ class JobMatch:
 
 @dataclass(frozen=True)
 class ReviewedMatch:
-    """What a verdict is written from. `health` is None if the file has no report yet."""
+    """What a verdict is written from. `health` is None if the file has no report yet.
+
+    For a blind job, `result` is redacted and `alias` stands for the candidate's name.
+    """
 
     result: MatchResult
     health: HealthReport | None = None
+    alias: str | None = None
 
 
 class LLM:
@@ -302,6 +306,8 @@ def verdict_template(rubric: JobRubric, item: ReviewedMatch) -> str:
     """Say what the numbers say, without a model."""
     result = item.result
     fit = {"Apply": "Strong", "Stretch": "Partial", "Skip": "Weak"}[result.label]
+    if item.alias:
+        fit = f"{item.alias} is a {fit.lower()}"
     must = len(rubric.must_have_skills)
     missing = result.missing_must_have
     similar = _similar_must_haves(rubric, result)

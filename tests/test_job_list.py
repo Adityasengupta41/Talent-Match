@@ -8,7 +8,7 @@ from talentmatch.ui.job_list import RankedJob, filter_jobs, most_common_gap, ran
 
 
 def job(id_: str, title: str = "Analyst") -> OpenJob:
-    return OpenJob(id_, title, "", "", make_rubric([id_]), Weights())
+    return OpenJob(id_, title, "", "", make_rubric([id_]), Weights(), blind_mode=False)
 
 
 def match(job_id: str, score: float, label: str = "Skip", missing: tuple[str, ...] = ()) -> MyMatch:

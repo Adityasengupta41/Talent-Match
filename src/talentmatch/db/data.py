@@ -66,6 +66,7 @@ class OpenJob:
     location: str
     rubric: JobRubric
     weights: Weights
+    blind_mode: bool
 
 
 @dataclass(frozen=True)
@@ -238,7 +239,7 @@ class Data:
         self.require_role("candidate")
         rows = _run(
             self._client.table("jobs")
-            .select("id, title, company, location, rubric, weights")
+            .select("id, title, company, location, rubric, weights, blind_mode")
             .eq("is_open", True)
             .not_.is_("rubric", None)
             .execute
@@ -454,6 +455,7 @@ def _open_job(row: dict[str, Any]) -> OpenJob:
         location=row["location"] or "",
         rubric=JobRubric.model_validate(row["rubric"]),
         weights=Weights.model_validate(row["weights"]),
+        blind_mode=row["blind_mode"],
     )
 
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+from talentmatch.core.blind import pseudonym, redact_matched
 from talentmatch.core.embeddings import Embedder, profile_text
 from talentmatch.core.extract import CorruptFile, Extracted, ExtractError, extract_text
 from talentmatch.core.health import HEALTH_VERSION, health_report
@@ -50,6 +51,7 @@ class Scorable(Protocol):
     id: str
     rubric: JobRubric
     weights: Weights
+    blind_mode: bool
 
 
 def outdated_matches(
@@ -60,7 +62,7 @@ def outdated_matches(
     `stored` maps job ids to the inputs hash of their match. The answer maps the ids of the
     outdated ones to the hash that a new match will have.
     """
-    current = {job.id: inputs_hash(profile, job.rubric, job.weights) for job in jobs}
+    current = {j.id: inputs_hash(profile, j.rubric, j.weights, j.blind_mode) for j in jobs}
     return {job_id: new for job_id, new in current.items() if stored.get(job_id) != new}
 
 
@@ -189,8 +191,23 @@ class Pipeline:
     def _refresh_job(self, job: ScorableJob, pairs: list[_Pair]) -> None:
         # A verdict describes one candidate, so it stays true until that candidate's inputs change.
         new = [pair for pair in pairs[:TOP_VERDICTS] if self._needs_verdict(pair)]
-        items = {p.resume.id: ReviewedMatch(self._result(p), p.resume.health) for p in new}
+        ids: dict[str, str] = {}
+        if job.blind_mode and new:
+            # A pseudonym comes from the match's id, which a new match only gets when it is saved.
+            self._save(pairs)
+            ids = {match.resume_id: match.id for match in self._repo.job_matches(job.id)}
+            pairs = new
+        items = {pair.resume.id: self._reviewed(pair, ids.get(pair.resume.id)) for pair in new}
         self._save(pairs, verdicts=write_verdicts(job.rubric, items, self._llm))
+
+    def _reviewed(self, pair: _Pair, match_id: str | None) -> ReviewedMatch:
+        """Gather what a verdict is written from, without identity if the job is blind."""
+        result, health = self._result(pair), pair.resume.health
+        if not pair.job.blind_mode:
+            return ReviewedMatch(result, health)
+        matched = redact_matched(result.matched_skills, pair.resume.profile.personal)
+        hidden = result.model_copy(update={"matched_skills": matched})
+        return ReviewedMatch(hidden, health, pseudonym(match_id) if match_id else None)
 
     def _needs_tip(self, pair: _Pair) -> bool:
         """A stored template stands for a failed call, or for a job that was not in the top yet."""
@@ -208,24 +225,25 @@ class Pipeline:
             return True
         if not self._may_retry(pair.stored):
             return False
-        reviewed = ReviewedMatch(self._result(pair), pair.resume.health)
+        reviewed = self._reviewed(pair, pair.stored.id)
         return pair.stored.verdict == verdict_template(pair.job.rubric, reviewed)
 
     def _may_retry(self, stored: StoredMatch) -> bool:
         return self._now() - stored.updated_at >= RETRY_TEMPLATES_AFTER
 
     def _pair(self, resume: ParsedResume, job: ScorableJob, stored: StoredMatch | None) -> _Pair:
-        current = inputs_hash(resume.profile, job.rubric, job.weights)
+        current = inputs_hash(resume.profile, job.rubric, job.weights, job.blind_mode)
         if stored is not None and stored.inputs_hash == current:
             return _Pair(resume, job, stored, None, stored.score)
-        result = score(resume.profile, job.rubric, job.weights, self._embedder)
+        result = self._score(resume, job)
         return _Pair(resume, job, None, result, result.score)
+
+    def _score(self, resume: ParsedResume, job: ScorableJob) -> MatchResult:
+        return score(resume.profile, job.rubric, job.weights, self._embedder, job.blind_mode)
 
     def _result(self, pair: _Pair) -> MatchResult:
         if pair.result is None:
-            pair.result = score(
-                pair.resume.profile, pair.job.rubric, pair.job.weights, self._embedder
-            )
+            pair.result = self._score(pair.resume, pair.job)
         return pair.result
 
     def _save(

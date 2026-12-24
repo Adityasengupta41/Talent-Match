@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from samples import INJECTION, make_report
 from supabase import PostgrestAPIError
 
+from talentmatch.core.blind import pseudonym
 from talentmatch.core.embeddings import Embedder
 from talentmatch.core.extract import CorruptFile, NoTextFound
 from talentmatch.core.health import HEALTH_VERSION
@@ -135,6 +136,7 @@ class World:
             "is_open": True,
             "rubric": rubric(SKILLS if must is None else must),
             "weights": {"skills": 0.5, "experience": 0.3, "education": 0.2},
+            "blind_mode": False,
         } | changes
         self.db.tables["jobs"].append(row)
         return row
@@ -569,3 +571,89 @@ def test_database_errors_become_a_plain_message(
     with pytest.raises(DataError, match="could not reach the database"):
         world.pipeline.score_job("j1")
     assert "Asha" not in caplog.text
+
+
+IDENTITY = ["Zubeida", "Quraishi", "zq@example.org", "98300 11223", "zubeida.dev", "Hilltop"]
+
+
+def add_identified_resume(world: World, id_: str, skills: int = 4) -> dict[str, Any]:
+    """Add an upload to job j1 whose quotes hold every kind of personal detail."""
+    world.add_resume(id_, skills=skills, job="j1")
+    row = world.db.tables["resumes"][-1]
+    row["parsed"]["personal"] = {
+        "name": "Zubeida Quraishi",
+        "email": "zq@example.org",
+        "phone": "+91 98300 11223",
+        "links": ["https://zubeida.dev"],
+        "location": "Pune",
+        "colleges": ["Hilltop College"],
+    }
+    quote = "Zubeida Quraishi (zq@example.org, 98300 11223, zubeida.dev) did it at Hilltop College"
+    for skill in row["parsed"]["skills"]:
+        skill["evidence"][0]["quote"] = quote
+    return row
+
+
+def assert_nameless(text: str) -> None:
+    assert not [part for part in IDENTITY if part.casefold() in text.casefold()]
+
+
+def test_a_blind_verdict_is_written_without_identity(world: World) -> None:
+    world.add_job("j1", blind_mode=True)
+    add_identified_resume(world, "r1")
+    world.pipeline.score_job("j1")
+    (prompt,) = world.llm.prompts
+    assert "did it at [hidden]" in prompt
+    assert_nameless(prompt)
+    match = world.matches()["r1", "j1"]
+    assert match["verdict"] == "Text 1 of call 1."
+    # The stored proof stays whole: the candidate sees the same match on their own page.
+    assert "Zubeida" in match["matched_skills"][0]["quote"]
+
+
+def test_a_blind_template_uses_the_pseudonym(world: World) -> None:
+    world.llm.error = LLMUnavailable("down")
+    world.add_job("j1", blind_mode=True)
+    add_identified_resume(world, "r1")
+    world.pipeline.score_job("j1")
+    match = world.matches()["r1", "j1"]
+    assert match["verdict"].startswith(f"{pseudonym(match['id'])} is a strong fit (100/100)")
+    assert_nameless(match["verdict"])
+    world.llm.error = None
+    world.wait(15)
+    world.pipeline.score_job("j1")  # the template is recognised as one, and replaced
+    assert world.matches()["r1", "j1"]["verdict"] == "Text 1 of call 2."
+
+
+def test_switching_blind_mode_rewrites_the_top_five_in_one_call(world: World) -> None:
+    job = world.add_job("j1")
+    for n in range(TOP_VERDICTS):
+        world.add_resume(f"r{n}", skills=4, job="j1")
+    world.add_resume("weak", skills=1, job="j1")
+    world.pipeline.score_job("j1")
+    before = {key: match["score"] for key, match in world.matches().items()}
+    ids = {key: match["id"] for key, match in world.matches().items()}
+    for call, blind in ((2, True), (3, False)):
+        job["blind_mode"] = blind
+        world.pipeline.score_job("j1")
+        world.pipeline.score_job("j1")
+        assert world.llm.schemas == ["NotesReply"] * call
+        after = world.matches()
+        verdicts = [after[f"r{n}", "j1"]["verdict"] for n in range(TOP_VERDICTS)]
+        assert verdicts == [f"Text {n} of call {call}." for n in range(1, 6)]
+        assert after["weak", "j1"]["verdict"] is None
+        assert {key: match["score"] for key, match in after.items()} == before
+        assert {key: match["id"] for key, match in after.items()} == ids
+
+
+def test_a_blind_job_keeps_the_recruiters_columns(world: World) -> None:
+    job = world.add_job("j1")
+    world.add_resume("r1", job="j1")
+    world.pipeline.score_job("j1")
+    world.matches()["r1", "j1"].update(status="shortlisted", revealed_at="2026-01-01")
+    job["blind_mode"] = True
+    world.pipeline.score_job("j1")
+    match = world.matches()["r1", "j1"]
+    assert (match["status"], match["revealed_at"]) == ("shortlisted", "2026-01-01")
+    for _, rows in world.db.writes:
+        assert all(not {"status", "revealed_at", "id"} & set(row) for row in rows)
