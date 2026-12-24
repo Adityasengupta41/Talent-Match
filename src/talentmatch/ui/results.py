@@ -4,8 +4,11 @@ import csv
 import io
 from collections.abc import Sequence
 
+from talentmatch.core.models import HealthCheck, HealthReport
 from talentmatch.core.scoring import CONFIG
 from talentmatch.db.data import Candidate
+
+STUFFING_CHECKS = ("listed_skills", "repeated_words")
 
 CSV_COLUMNS = [
     "Rank",
@@ -40,6 +43,23 @@ def needs_human_look(candidates: Sequence[Candidate]) -> list[tuple[int, Candida
         for place, candidate in enumerate(candidates, start=1)
         if candidate.health and candidate.health.parse_confidence == "low"
     ]
+
+
+def stuffing_problems(report: HealthReport) -> list[HealthCheck]:
+    """Return the checks that found many skills without proof, or a word repeated too often."""
+    return [c for c in report.checks if c.id in STUFFING_CHECKS and c.status != "ok"]
+
+
+def review_reasons(report: HealthReport | None) -> list[str]:
+    """Name what a recruiter should know about a CV file, for its card and for the table."""
+    if report is None:
+        return []
+    found = {
+        "Hidden text removed": report.hidden_text_removed,
+        "Text aimed at AI screeners": report.injection_suspected,
+        "Possible keyword stuffing": bool(stuffing_problems(report)),
+    }
+    return [reason for reason, is_found in found.items() if is_found]
 
 
 def ranking_csv(candidates: Sequence[Candidate]) -> bytes:

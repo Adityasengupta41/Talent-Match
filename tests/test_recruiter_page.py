@@ -4,7 +4,14 @@ import re
 
 import pytest
 import streamlit as st
-from samples import INJECTION, flagged_report, make_profile, make_report, make_rubric
+from samples import (
+    INJECTION,
+    flagged_report,
+    make_profile,
+    make_report,
+    make_rubric,
+    stuffed_report,
+)
 from streamlit.testing.v1 import AppTest
 from test_candidate_page import Site, click, page_html, pdf, site  # noqa: F401
 
@@ -192,6 +199,21 @@ def test_a_card_shows_the_flags_and_misread_cvs_are_listed_below(ranked: Site) -
     last = max(m["resume_id"] for m in ranked.db.tables["matches"])
     assert last == resumes[-1]["id"]
     assert list(unsure["Name"]) == ["Other 4"] and list(unsure["#"]) == [7]
+
+
+def test_the_table_flags_cvs_below_the_cards(ranked: Site) -> None:
+    resumes = ranked.db.tables["resumes"]
+    for row in resumes:
+        row["health"] = make_report().model_dump(mode="json")
+    resumes[-2]["health"] = stuffed_report().model_dump(mode="json")
+    resumes[-1]["health"] = flagged_report().model_dump(mode="json")
+    app = click(ranked.open(), "Candidates")
+    assert not app.exception
+    assert "⚠" not in page_html(app)
+    assert list(app.dataframe[0].value["Flags"]) == [
+        "Possible keyword stuffing",
+        "Hidden text removed, Text aimed at AI screeners",
+    ]
 
 
 def test_the_number_of_cards_can_be_changed(ranked: Site) -> None:

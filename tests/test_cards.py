@@ -1,5 +1,5 @@
 import pytest
-from samples import INJECTION, flagged_report, make_profile, make_report
+from samples import INJECTION, flagged_report, make_profile, make_report, stuffed_report
 
 from talentmatch.core.models import Evidence, HealthCheck, Skill
 from talentmatch.ui.cards import REVIEW_MANUALLY, health_card, profile_card, review_flags
@@ -62,6 +62,16 @@ def test_review_flags_show_what_was_found() -> None:
     clean = review_flags(make_report())
     assert "⚠" not in clean and "<details" not in clean
     assert review_flags(None) == ""
+
+
+def test_a_recruiter_is_warned_about_keyword_stuffing() -> None:
+    html = review_flags(stuffed_report())
+    assert "⚠ Possible keyword stuffing" in html
+    assert "Many skills are only listed: 36 skills are listed." in html
+    assert "&lt;b&gt;" in review_flags(stuffed_report("<b>"))
+    fine = stuffed_report()
+    fine.checks[0].status = "ok"
+    assert "stuffing" not in review_flags(fine) and "listed" not in review_flags(fine)
 
 
 @pytest.mark.parametrize("render", [review_flags, lambda r: health_card(r, make_profile("SQL"))])

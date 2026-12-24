@@ -18,7 +18,7 @@ from talentmatch.core.models import (
 from talentmatch.core.scoring import is_demonstrated, years_of_experience
 from talentmatch.db.data import Candidate, MyJob
 from talentmatch.ui.job_list import RankedJob
-from talentmatch.ui.results import display_name, source_name
+from talentmatch.ui.results import display_name, review_reasons, source_name, stuffing_problems
 
 EDUCATION_NAMES = {
     EducationLevel.NONE: "Not stated",
@@ -119,10 +119,7 @@ def review_flags(report: HealthReport | None) -> str:
     if report is None:
         return ""
     badges, samples = [confidence_badge(report.parse_confidence)], ""
-    if report.hidden_text_removed:
-        badges.append('<span class="badge-warn">⚠ Hidden text removed</span>')
-    if report.injection_suspected:
-        badges.append('<span class="badge-warn">⚠ Text aimed at AI screeners</span>')
+    badges += [f'<span class="badge-warn">⚠ {reason}</span>' for reason in review_reasons(report)]
     for check in report.checks:
         if check.id in ("hidden_text", "prompt_injection") and check.samples:
             samples += f"<p>{escape(check.title)}</p>{_samples(check)}"
@@ -131,6 +128,8 @@ def review_flags(report: HealthReport | None) -> str:
     warning = ""
     if report.parse_confidence == "low":
         warning = f'<div class="note">{REVIEW_MANUALLY}</div>'
+    for check in stuffing_problems(report):
+        warning += f'<div class="note">{escape(f"{check.title}: {check.detail}")}</div>'
     return f'<div class="chips">{"".join(badges)}{samples}</div>{warning}'
 
 

@@ -11,6 +11,7 @@ from talentmatch.ui.results import (
     display_name,
     needs_human_look,
     ranking_csv,
+    review_reasons,
     source_name,
 )
 
@@ -162,6 +163,7 @@ def _table(placed: list[tuple[int, Candidate]], key: str) -> None:
                 "Score": int(candidate.score),
                 "Label": candidate.label,
                 "Missing must-haves": ", ".join(candidate.missing_must_have),
+                "Flags": ", ".join(review_reasons(candidate.health)),
                 "Status": candidate.status,
                 "Source": source_name(candidate),
             }

@@ -65,6 +65,19 @@ def make_report(**changes: Any) -> HealthReport:
     return HealthReport(**values | changes)
 
 
+def stuffed_report(detail: str = "36 skills are listed.") -> HealthReport:
+    """A report on a CV that lists many skills and shows none of them in use."""
+    check = HealthCheck(
+        id="listed_skills",
+        status="warn",
+        title="Many skills are only listed",
+        detail=detail,
+        fix="Go.",
+        samples=["Python"],
+    )
+    return make_report(checks=[check])
+
+
 def flagged_report(sample: str = INJECTION, **changes: Any) -> HealthReport:
     """A report on a file with a hidden instruction."""
     checks = [

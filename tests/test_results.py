@@ -3,12 +3,18 @@ import io
 from dataclasses import replace
 
 import pytest
-from samples import make_report
+from samples import flagged_report, make_report, stuffed_report
 
 from talentmatch.core.models import ComponentScores, MatchedSkill
 from talentmatch.db.data import Candidate
 from talentmatch.ui.cards import candidate_card
-from talentmatch.ui.results import all_weak, display_name, needs_human_look, ranking_csv
+from talentmatch.ui.results import (
+    all_weak,
+    display_name,
+    needs_human_look,
+    ranking_csv,
+    review_reasons,
+)
 
 ASHA = Candidate(
     match_id="m1",
@@ -94,3 +100,12 @@ def test_a_misread_cv_needs_a_human_look_even_in_last_place() -> None:
     unsure = replace(UNNAMED, score=1, health=make_report(parse_confidence="low"))
     fine = replace(ASHA, health=make_report(parse_confidence="medium"))
     assert needs_human_look([fine, UNNAMED, unsure]) == [(3, unsure)]
+
+
+def test_the_reasons_to_review_a_cv_are_named_in_words() -> None:
+    assert review_reasons(None) == review_reasons(make_report()) == []
+    assert review_reasons(flagged_report()) == ["Hidden text removed", "Text aimed at AI screeners"]
+    repeated = stuffed_report()
+    repeated.checks[0].id = "repeated_words"
+    for report in (stuffed_report(), repeated):
+        assert review_reasons(report) == ["Possible keyword stuffing"]
