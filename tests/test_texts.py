@@ -70,6 +70,7 @@ def matched(
         similarity=0.8 if similar_to else None,
         quote=quote,
         section="experience",
+        demonstrated=True,
     )
 
 
