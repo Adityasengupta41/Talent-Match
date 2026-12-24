@@ -174,7 +174,9 @@ def test_a_recruiter_cannot_use_candidate_methods(call: tuple[Any, ...]) -> None
         getattr(data, call[0])(*call[1:])
 
 
-DRAFT = JobDraft("Nurse", "", "Kolkata", "We need triage.", make_rubric(["triage"]), Weights())
+DRAFT = JobDraft(
+    "Nurse", "", "Kolkata", "We need triage.", make_rubric(["triage"]), Weights(), False
+)
 RECRUITER_CALLS = [
     ("my_jobs",),
     ("create_job", DRAFT),
@@ -186,7 +188,9 @@ RECRUITER_CALLS = [
     ("delete_bulk_resume", "id"),
     ("job_matches", "job"),
     ("set_match_status", "match", "shortlisted"),
-    ("cv_link", "resume"),
+    ("cv_link", "match"),
+    ("set_blind_mode", "job", False),
+    ("reveal", "match"),
 ]
 
 
@@ -269,9 +273,61 @@ def test_cv_link_is_signed_only_after_the_recruiters_own_read(
     with pytest.raises(DataError, match="no longer available"):
         data.cv_link("hidden by row-level security")
     assert asked == []
-    row = add_cv(db)
-    assert row["file_path"] in data.cv_link(row["id"])
-    assert db.signed == [(row["file_path"], 300)]
+    match = add_match(data, db)
+    assert f"{ME}/old.pdf" in data.cv_link(match["id"])
+    assert db.signed == [(f"{ME}/old.pdf", 300)]
+
+
+def add_match(data: Data, db: MemorySupabase, blind: bool = False, **changes: Any) -> dict:
+    """Post a job and match one CV to it."""
+    job_id = data.create_job(replace(DRAFT, blind_mode=blind))
+    row = db.defaults("matches") | {"job_id": job_id, "resume_id": add_cv(db)["id"]} | changes
+    db.tables["matches"].append(row)
+    return row
+
+
+def test_a_hidden_candidates_cv_stays_closed_until_the_reveal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, db = make_data("recruiter")
+    monkeypatch.setattr("talentmatch.db.data.get_admin_repo", lambda: AdminRepo(db))
+    match = add_match(data, db, blind=True, status="shortlisted")
+    with pytest.raises(DataError, match="Reveal the candidate first"):
+        data.cv_link(match["id"])
+    assert db.signed == []
+    data.reveal(match["id"])
+    assert db.writes[-1] == ("matches", [{"revealed_at": match["revealed_at"]}])
+    assert data.cv_link(match["id"])
+
+
+def test_a_refused_reveal_gives_a_friendly_message() -> None:
+    data, db = make_data("recruiter")
+    match = add_match(data, db, blind=True)
+    with pytest.raises(DataError, match="Shortlist this candidate first"):
+        data.reveal(match["id"])
+    assert match["revealed_at"] is None
+    match["status"] = "shortlisted"
+    data.reveal(match["id"])
+    first = match["revealed_at"]
+    for id_ in (match["id"], "someone else's match"):
+        with pytest.raises(DataError, match="already revealed, or no longer on your list"):
+            data.reveal(id_)
+    assert match["revealed_at"] == first
+    db.error = httpx.ConnectError("raw detail")
+    with pytest.raises(DataError, match="could not reach"):
+        data.reveal(match["id"])
+
+
+def test_only_the_owner_switches_blind_mode() -> None:
+    data, db = make_data("recruiter")
+    job_id = data.create_job(DRAFT)
+    for on in (True, False, True):
+        data.set_blind_mode(job_id, on)
+        assert data.my_jobs()[0].blind_mode is on
+    db.tables["jobs"][0]["recruiter_id"] = "someone-else"
+    with pytest.raises(DataError, match="not found among your jobs"):
+        data.set_blind_mode(job_id, False)
+    assert db.tables["jobs"][0]["blind_mode"] is True
 
 
 def test_applying_twice_makes_one_application() -> None:

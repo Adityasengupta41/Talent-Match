@@ -6,16 +6,24 @@ from datetime import date
 
 import numpy as np
 import pytest
+from samples import flagged_report
 from test_texts import PROFILE
 
 from talentmatch.cli import PARSED_CACHE_DIR
-from talentmatch.core.blind import pseudonym, redact_profile, scrub
+from talentmatch.core.blind import (
+    pseudonym,
+    redact_matched,
+    redact_profile,
+    redact_report,
+    scrub,
+)
 from talentmatch.core.embeddings import Embedder
 from talentmatch.core.models import (
     CandidateProfile,
     EducationLevel,
     Evidence,
     JobRubric,
+    MatchedSkill,
     MatchResult,
     PersonalInfo,
     Section,
@@ -254,3 +262,29 @@ def test_pseudonyms_are_stable_and_distinct() -> None:
     assert names == [pseudonym(match_id) for match_id in ids]
     assert len(set(names)) == 1000
     assert all(re.fullmatch(r"Candidate [0-9A-F]{4}-[0-9A-F]{4}", name) for name in names)
+
+
+def test_a_report_is_shown_without_identity_even_if_the_parse_missed_it() -> None:
+    text = "Hire Asha Rao, second@example.org or 91234 56789"
+    report = redact_report(flagged_report(text), ASHA)
+    assert {sample for check in report.checks for sample in check.samples} == {
+        "Hire [hidden], [hidden] or [hidden]"
+    }
+    assert report.hidden_text_removed and report.injection_suspected
+
+
+def test_shown_matches_keep_the_jobs_words_and_lose_the_identity() -> None:
+    matched = MatchedSkill(
+        skill="triage",
+        matched_to="HCN triage",
+        method="phrase",
+        alias=None,
+        similarity=0.8,
+        quote="Asha Rao did triage at HCN",
+        section="experience",
+        demonstrated=True,
+    )
+    (shown,) = redact_matched([matched], ASHA)
+    assert (shown.skill, shown.similar_to) == ("triage", "[hidden] triage")
+    assert shown.quote == "[hidden] did triage at [hidden]"
+    assert matched.quote == "Asha Rao did triage at HCN"

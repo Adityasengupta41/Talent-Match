@@ -8,12 +8,13 @@ import logging
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import ValidationError
 from supabase import StorageException
 
+from talentmatch.core.blind import pseudonym, redact_matched, redact_report, scrub
 from talentmatch.core.models import (
     CandidateProfile,
     ComponentScores,
@@ -21,6 +22,7 @@ from talentmatch.core.models import (
     JobRubric,
     Label,
     MatchedSkill,
+    PersonalInfo,
     Weights,
 )
 from talentmatch.db.admin import get_admin_repo
@@ -46,7 +48,10 @@ CONTENT_TYPES = {
 }
 ALREADY_EXISTS = "23505"
 NOT_ALLOWED = "42501"
+# What a trigger may refuse a change with. docs/schema.md does not say which one this trigger uses.
+TRIGGER_REFUSALS = (NOT_ALLOWED, "P0001", "23514")
 CV_LINK_SECONDS = 5 * 60
+NOBODY = PersonalInfo(name=None, email=None, phone=None, links=[], location=None, colleges=[])
 UNREACHABLE = "We could not reach the database. Try again in a minute."
 
 
@@ -93,6 +98,7 @@ class JobDraft:
     raw_jd: str
     rubric: JobRubric
     weights: Weights
+    blind_mode: bool
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,7 @@ class MyJob:
     raw_jd: str
     rubric: JobRubric | None
     weights: Weights
+    blind_mode: bool
     is_open: bool
     created_at: datetime
     candidates: int  # scored applicants and bulk uploads
@@ -120,11 +127,11 @@ MatchStatus = Literal["new", "shortlisted", "rejected"]
 
 @dataclass(frozen=True)
 class Candidate:
-    """How one resume fits one of my jobs."""
+    """How one resume fits one of my jobs. While `is_hidden`, nothing here tells who it is."""
 
     match_id: str
     resume_id: str
-    name: str | None
+    name: str | None  # a pseudonym while the candidate is hidden
     applied: bool  # False for my own bulk upload
     score: float
     label: Label
@@ -136,6 +143,12 @@ class Candidate:
     verdict: str
     status: MatchStatus
     health: HealthReport | None = None  # None until the job is scored again
+    blind_mode: bool = False  # of the job
+    revealed_at: datetime | None = None
+
+    @property
+    def is_hidden(self) -> bool:
+        return self.blind_mode and self.revealed_at is None
 
 
 class Data:
@@ -289,8 +302,8 @@ class Data:
         rows = _run(
             self._client.table("jobs")
             .select(
-                "id, title, company, location, raw_jd, rubric, weights, is_open, created_at, "
-                "matches(count)"
+                "id, title, company, location, raw_jd, rubric, weights, blind_mode, is_open, "
+                "created_at, matches(count)"
             )
             .eq("recruiter_id", self.user.id)
             .order("created_at", desc=True)
@@ -311,6 +324,11 @@ class Data:
     def set_job_open(self, job_id: str, is_open: bool) -> None:
         self.require_role("recruiter")
         self._update_own_job(job_id, {"is_open": is_open})
+
+    def set_blind_mode(self, job_id: str, on: bool) -> None:
+        """Hide or show who the candidates are. Score the job afterwards to rewrite its verdicts."""
+        self.require_role("recruiter")
+        self._update_own_job(job_id, {"blind_mode": on})
 
     def my_bulk_hashes(self, job_id: str) -> dict[str, BulkFile]:
         """Return the files I uploaded for this job, by hash."""
@@ -337,13 +355,17 @@ class Data:
         self._delete_resume(resume_id)
 
     def job_matches(self, job_id: str) -> list[Candidate]:
-        """Return a job's candidates, best first, in the order in which verdicts are written."""
+        """Return a job's candidates, best first, in the order in which verdicts are written.
+
+        On a blind job, identities are removed here, so that no page can show one by mistake.
+        """
         self.require_role("recruiter")
         rows = _run(
             self._client.table("matches")
             .select(
                 "id, resume_id, score, label, breakdown, matched_skills, missing_skills, verdict, "
-                "status, resumes(candidate_id, health, name:parsed->personal->>name)"
+                "status, revealed_at, jobs(blind_mode), "
+                "resumes(candidate_id, health, personal:parsed->personal)"
             )
             .eq("job_id", job_id)
             .execute
@@ -357,18 +379,35 @@ class Data:
         if not _run(query.execute):
             raise DataError("This candidate is no longer on your list.")
 
-    def cv_link(self, resume_id: str) -> str:
-        """Return a link to the CV that works for 5 minutes.
+    def reveal(self, match_id: str) -> None:
+        """Show who a shortlisted candidate of a blind job is. The database keeps this for good."""
+        self.require_role("recruiter")
+        now = datetime.now(UTC).isoformat()
+        query = self._client.table("matches").update({"revealed_at": now}).eq("id", match_id)
+        try:
+            rows = query.is_("revealed_at", None).execute().data
+        except QUERY_ERRORS as error:
+            refusal = "Shortlist this candidate first. Then you can reveal who they are."
+            raise _data_error(error, dict.fromkeys(TRIGGER_REFUSALS, refusal)) from error
+        if not rows:
+            raise DataError("This candidate is already revealed, or no longer on your list.")
+
+    def cv_link(self, match_id: str) -> str:
+        """Return a link to a candidate's CV that works for 5 minutes.
 
         The user's own client looks the file up, so row-level security decides who may see it.
         Only then does the admin client, which could open any file, sign a link to it.
         """
         self.require_role("recruiter")
-        query = self._client.table("resumes").select("file_path").eq("id", resume_id)
-        rows = _run(query.execute)
-        if not rows:
+        query = self._client.table("matches").select(
+            "id, revealed_at, jobs(blind_mode), resumes(file_path)"
+        )
+        rows = _run(query.eq("id", match_id).execute)
+        if not rows or not rows[0]["resumes"]:
             raise DataError("This CV is no longer available to you.")
-        return get_admin_repo().signed_url(rows[0]["file_path"], CV_LINK_SECONDS)
+        if _is_hidden(rows[0]):
+            raise DataError("This CV shows who the candidate is. Reveal the candidate first.")
+        return get_admin_repo().signed_url(rows[0]["resumes"]["file_path"], CV_LINK_SECONDS)
 
     def _update_own_job(self, job_id: str, values: dict[str, Any]) -> None:
         query = self._client.table("jobs").update(values).eq("id", job_id)
@@ -468,6 +507,7 @@ def _my_job(row: dict[str, Any]) -> MyJob:
         raw_jd=row["raw_jd"],
         rubric=JobRubric.model_validate(row["rubric"]) if row["rubric"] else None,
         weights=Weights.model_validate(row["weights"]),
+        blind_mode=row["blind_mode"],
         is_open=row["is_open"],
         created_at=datetime.fromisoformat(row["created_at"]),
         candidates=row["matches"][0]["count"],
@@ -476,22 +516,44 @@ def _my_job(row: dict[str, Any]) -> MyJob:
 
 def _candidate(row: dict[str, Any]) -> Candidate:
     resume = row["resumes"] or {}
+    personal = PersonalInfo.model_validate(resume.get("personal") or NOBODY)
+    name, verdict = personal.name, row["verdict"] or ""
+    matched = [MatchedSkill.model_validate(skill) for skill in row["matched_skills"]]
+    health = _health(resume.get("health"), row["resume_id"])
+    if _is_hidden(row):
+        name = pseudonym(row["id"])
+        matched = redact_matched(matched, personal)
+        # A verdict may be from before the job became blind.
+        verdict = scrub(verdict, personal)
+        health = redact_report(health, personal) if health else None
+    revealed_at = row["revealed_at"]
     return Candidate(
         match_id=row["id"],
         resume_id=row["resume_id"],
-        name=resume.get("name"),
+        name=name,
         applied=resume.get("candidate_id") is not None,
         score=row["score"],
         label=row["label"],
         components=ComponentScores.model_validate(row["breakdown"]["components"]),
         must_have_multiplier=row["breakdown"]["must_have_multiplier"],
-        matched_skills=[MatchedSkill.model_validate(skill) for skill in row["matched_skills"]],
+        matched_skills=matched,
         missing_must_have=row["missing_skills"]["must_have"],
         missing_nice_to_have=row["missing_skills"]["nice_to_have"],
-        verdict=row["verdict"] or "",
+        verdict=verdict,
         status=row["status"],
-        health=_health(resume.get("health"), row["resume_id"]),
+        health=health,
+        blind_mode=_is_blind(row),
+        revealed_at=datetime.fromisoformat(revealed_at) if revealed_at else None,
     )
+
+
+def _is_blind(match: dict[str, Any]) -> bool:
+    """A job that cannot be read counts as blind: hiding too much is the safe mistake."""
+    return match["jobs"] is None or match["jobs"]["blind_mode"]
+
+
+def _is_hidden(match: dict[str, Any]) -> bool:
+    return _is_blind(match) and match["revealed_at"] is None
 
 
 def _health(stored: Any, resume_id: str) -> HealthReport | None:
@@ -511,6 +573,7 @@ def _job_row(draft: JobDraft) -> dict[str, Any]:
         "raw_jd": draft.raw_jd,
         "rubric": draft.rubric.model_dump(mode="json"),
         "weights": draft.weights.model_dump(mode="json"),
+        "blind_mode": draft.blind_mode,
     }
 
 

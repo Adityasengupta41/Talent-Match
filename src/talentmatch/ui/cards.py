@@ -28,6 +28,9 @@ EDUCATION_NAMES = {
     EducationLevel.MASTER: "Master's degree",
     EducationLevel.PHD: "PhD",
 }
+BLIND_JOB = (
+    "Blind screening: the recruiter sees your skills first, your name only if you're shortlisted."
+)
 REVIEW_MANUALLY = "Review manually: our parser may have misread this CV"
 
 
@@ -135,8 +138,9 @@ def job_card(item: RankedJob) -> str:
     job, match = item.job, item.match
     place = " · ".join(part for part in (job.company, job.location) if part)
     tip = f'<div class="note">{escape(match.tip)}</div>' if match.tip else ""
+    blind = f'<span class="tag">{BLIND_JOB}</span>' if job.blind_mode else ""
     return (
-        f"{card_head(job.title, place, match.score, match.label)}"
+        f"{card_head(job.title, place, match.score, match.label)}{blind}"
         f"{matched_row(match.matched_skills)}"
         f"{missing_rows(match.missing_must_have, match.missing_nice_to_have)}{tip}"
     )

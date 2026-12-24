@@ -42,6 +42,7 @@ def results(data: Data, job_id: str) -> None:
             "appear here by themselves."
         )
         return
+    blind_banner(candidates)
     top = _toolbar(candidates, job_id)
     if all_weak(candidates):
         st.info("Every candidate is below 50. Check whether the must-haves are too strict.")
@@ -55,6 +56,14 @@ def results(data: Data, job_id: str) -> None:
     if len(candidates) > top:
         st.subheader("Everyone else")
         _table(list(enumerate(candidates, start=1))[top:], key="other_candidates")
+
+
+def blind_banner(candidates: list[Candidate]) -> None:
+    if any(candidate.blind_mode for candidate in candidates):
+        st.info(
+            "Blind screening is on: identities are hidden until you shortlist and reveal.",
+            icon=":material/visibility_off:",
+        )
 
 
 def human_look(candidates: list[Candidate]) -> None:
@@ -101,8 +110,39 @@ def _candidate_buttons(candidate: Candidate, data: Data) -> None:
     st.session_state[key] = candidate.status == "shortlisted"
     with st.container(horizontal=True, vertical_alignment="center"):
         st.toggle("Shortlist", key=key, on_change=_save_shortlist, args=(data, candidate, key))
-        if st.button("View CV", key=f"cv-{candidate.match_id}"):
-            st.link_button("Open CV (link works for 5 minutes)", data.cv_link(candidate.resume_id))
+        identity_buttons(candidate, data)
+
+
+def identity_buttons(candidate: Candidate, data: Data) -> None:
+    """Offer the CV, or on a hidden candidate the reveal, which needs a shortlisted one."""
+    if candidate.is_hidden:
+        if candidate.status == "shortlisted":
+            reveal_button(candidate, data)
+        return
+    if st.button("View CV", key=f"cv-{candidate.match_id}"):
+        st.link_button("Open CV (link works for 5 minutes)", data.cv_link(candidate.match_id))
+    if candidate.blind_mode:
+        st.caption(f"Revealed on {candidate.revealed_at:%d %b %Y}")
+
+
+def reveal_button(candidate: Candidate, data: Data) -> None:
+    with st.popover("Reveal identity"):
+        st.write("This is recorded and can't be undone.")
+        st.button(
+            "Yes, reveal",
+            key=f"reveal-{candidate.match_id}",
+            type="primary",
+            on_click=_save_reveal,
+            args=(data, candidate),
+        )
+
+
+def _save_reveal(data: Data, candidate: Candidate) -> None:
+    try:
+        data.reveal(candidate.match_id)
+    except DataError as error:
+        st.session_state[STATUS_ERROR_KEY] = str(error)
+    load_candidates.clear()
 
 
 def _save_shortlist(data: Data, candidate: Candidate, key: str) -> None:

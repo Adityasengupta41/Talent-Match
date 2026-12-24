@@ -159,6 +159,8 @@ class MemoryQuery:
     def update(self, values: dict[str, Any]) -> "MemoryQuery":
         def write() -> list[dict[str, Any]]:
             found = self._found()
+            if "revealed_at" in values:
+                self._client.guard_reveal(found)
             for row in found:
                 row.update(values)
             return found
@@ -255,6 +257,12 @@ class MemorySupabase:
         elif table == "matches":
             row |= {"status": "new", "revealed_at": None}
         return row
+
+    def guard_reveal(self, matches: list[dict[str, Any]]) -> None:
+        """The trigger `matches_guard_reveal`."""
+        for row in matches:
+            if row["status"] != "shortlisted" or row["revealed_at"] is not None:
+                raise PostgrestAPIError({"code": "P0001", "message": "raw detail"})
 
     def check_unique(self, table: str, row: dict[str, Any]) -> None:
         keys = ("candidate_id", "job_id")

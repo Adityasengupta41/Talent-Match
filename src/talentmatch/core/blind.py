@@ -9,7 +9,15 @@ import hashlib
 import re
 from collections.abc import Iterable
 
-from talentmatch.core.models import CandidateProfile, Evidence, MatchedSkill, PersonalInfo, Skill
+from talentmatch.core.health import EMAIL, PHONE
+from talentmatch.core.models import (
+    CandidateProfile,
+    Evidence,
+    HealthReport,
+    MatchedSkill,
+    PersonalInfo,
+    Skill,
+)
 from talentmatch.core.scoring import is_list_quote
 
 HIDDEN = "[hidden]"
@@ -82,6 +90,22 @@ def redact_matched(matched: Iterable[MatchedSkill], personal: PersonalInfo) -> l
         )
         for match in matched
     ]
+
+
+def redact_report(report: HealthReport, personal: PersonalInfo) -> HealthReport:
+    """Return a copy for showing. Its samples come from anywhere in the file, not from the parse."""
+
+    def hide(text: str) -> str:
+        # The file may hold a second email or number that the parse did not pick up.
+        return PHONE.sub(HIDDEN, EMAIL.sub(HIDDEN, scrub(text, personal)))
+
+    checks = [
+        check.model_copy(
+            update={"detail": hide(check.detail), "samples": [hide(s) for s in check.samples]}
+        )
+        for check in report.checks
+    ]
+    return report.model_copy(update={"checks": checks})
 
 
 def scrub(text: str, personal: PersonalInfo) -> str:

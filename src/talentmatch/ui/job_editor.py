@@ -28,6 +28,8 @@ ROWS_KEY, TABLE_KEY = "job_skill_rows", "job_table_number"
 WEIGHTS_KEY = "job_saved_weights"
 DRAFT_KEY = "job_new_draft"
 PROBLEM_KEY = "job_draft_problem"
+# Whether the saved job is blind, and whether the recruiter was asked about showing identities.
+WAS_BLIND_KEY, ASKED_KEY = "job_was_blind", "job_asked_to_show"
 
 
 def open_editor(job: MyJob | None) -> None:
@@ -37,6 +39,8 @@ def open_editor(job: MyJob | None) -> None:
     state["job_company"] = job.company if job else ""
     state["job_location"] = job.location if job else ""
     state["job_jd"] = job.raw_jd if job else ""
+    state["job_blind"] = state[WAS_BLIND_KEY] = job.blind_mode if job else False
+    state.pop(ASKED_KEY, None)
     state[WEIGHTS_KEY] = job.weights if job else Weights()
     _set_sliders(state[WEIGHTS_KEY])
     state.pop(DRAFT_KEY, None)
@@ -63,8 +67,11 @@ def job_editor() -> JobDraft | None:
     _draft_button()
     _rubric_fields()
     weights = _weight_sliders()
-    st.checkbox("Blind mode (coming soon)", disabled=True)
-    if not st.button("Save job", type="primary"):
+    st.toggle("Blind screening", key="job_blind")
+    st.caption(
+        "Hides names, contact details, links and colleges until you shortlist and reveal someone."
+    )
+    if not _save_confirmed():
         return None
     if not state["job_title"].strip() or not state["job_jd"].strip():
         st.error("Please enter a job title and the job description.")
@@ -73,6 +80,24 @@ def job_editor() -> JobDraft | None:
         st.error("At least one weight must be above zero.")
         return None
     return _job_draft(weights)
+
+
+def _save_confirmed() -> bool:
+    """Draw the save button. Switching blind screening off takes a second click.
+
+    It is asked for jobs without candidates too: the page's count may be older than an upload.
+    """
+    state = st.session_state
+    saved = st.button("Save job", type="primary")
+    if state["job_blind"] or not state[WAS_BLIND_KEY]:
+        state.pop(ASKED_KEY, None)
+        return saved
+    if saved:
+        state[ASKED_KEY] = True
+    if ASKED_KEY not in state:
+        return False
+    st.warning("Without blind screening, you will see who every candidate is.")
+    return st.button("Show identities and save")
 
 
 def _draft_button() -> None:
@@ -168,4 +193,5 @@ def _job_draft(weights: Weights) -> JobDraft:
             skill_aliases=skills.aliases,
         ),
         weights=weights,
+        blind_mode=state["job_blind"],
     )
