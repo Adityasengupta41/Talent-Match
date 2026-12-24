@@ -8,8 +8,9 @@ from html import escape
 
 from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence, MatchedSkill
 from talentmatch.core.scoring import years_of_experience
-from talentmatch.db.data import MyJob
+from talentmatch.db.data import Candidate, MyJob
 from talentmatch.ui.job_list import RankedJob
+from talentmatch.ui.results import display_name, source_name
 
 EDUCATION_NAMES = {
     EducationLevel.NONE: "Not stated",
@@ -111,4 +112,29 @@ def my_job_card(job: MyJob) -> str:
         f'<span class="muted">{escape(place)}</span></div>'
         f'<div class="card-score"><span class="badge-{state}">{state.capitalize()}</span><br>'
         f"<small>{people} · {job.created_at:%d %b %Y}</small></div></div>"
+    )
+
+
+def candidate_card(candidate: Candidate, place: int) -> str:
+    head = card_head(
+        f"{place}. {display_name(candidate, place)}",
+        "",
+        candidate.score,
+        candidate.label,
+        source_name(candidate),
+    )
+    bars = "".join(
+        f"<div><span>{name.capitalize()}</span>"
+        f'<i><b style="width:{value:.0%}"></b></i><em>{value:.0%}</em></div>'
+        for name, value in candidate.components.model_dump().items()
+    )
+    penalty = ""
+    if candidate.must_have_multiplier < 1:
+        cut = f"{1 - candidate.must_have_multiplier:.0%}"
+        penalty = f'<div class="muted">Must-have gaps lower the score by {cut}.</div>'
+    verdict = f'<div class="note">{escape(candidate.verdict)}</div>' if candidate.verdict else ""
+    return (
+        f'{head}{verdict}<div class="bars">{bars}</div>{penalty}'
+        f"{missing_rows(candidate.missing_must_have, candidate.missing_nice_to_have)}"
+        f"{matched_row(candidate.matched_skills)}"
     )

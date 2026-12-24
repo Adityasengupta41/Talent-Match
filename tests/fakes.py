@@ -233,6 +233,7 @@ class MemorySupabase:
         self.files: dict[str, bytes] = {}
         self.writes: list[tuple[str, list[dict[str, Any]]]] = []
         self.downloads: list[str] = []
+        self.signed: list[tuple[str, int]] = []
         self.error: Exception | None = None
         self.user_id = "id-of-asha@example.com"  # who `auth.uid()` is in the real database
         self.now = datetime(2026, 12, 24, tzinfo=UTC)
@@ -270,6 +271,10 @@ class MemorySupabase:
     def remove(self, paths: list[str]) -> None:
         for path in paths:
             self.files.pop(path, None)
+
+    def create_signed_url(self, path: str, seconds: int) -> dict[str, str]:
+        self.signed.append((path, seconds))
+        return {"signedURL": f"https://example.supabase.co/{path}?token=t"}
 
     def download(self, path: str) -> bytes:
         self.downloads.append(path)

@@ -1,0 +1,60 @@
+"""The recruiter's ranking as text and as a file. Does not import Streamlit."""
+
+import csv
+import io
+from collections.abc import Sequence
+
+from talentmatch.core.scoring import CONFIG
+from talentmatch.db.data import Candidate
+
+CSV_COLUMNS = [
+    "Rank",
+    "Name",
+    "Score",
+    "Label",
+    "Skills %",
+    "Experience %",
+    "Education %",
+    "Missing must-haves",
+    "Status",
+    "Source",
+]
+
+
+def display_name(candidate: Candidate, place: int) -> str:
+    return (candidate.name or "").strip() or f"Candidate #{place}"
+
+
+def source_name(candidate: Candidate) -> str:
+    return "Applied via TalentMatch" if candidate.applied else "Uploaded by you"
+
+
+def all_weak(candidates: Sequence[Candidate]) -> bool:
+    return all(candidate.score < CONFIG.stretch_from for candidate in candidates)
+
+
+def ranking_csv(candidates: Sequence[Candidate]) -> bytes:
+    """Write the full ranking, best first, in the encoding that Excel recognises by itself."""
+    file = io.StringIO(newline="")
+    writer = csv.writer(file)
+    writer.writerow(CSV_COLUMNS)
+    for place, candidate in enumerate(candidates, start=1):
+        parts = candidate.components
+        writer.writerow(
+            [
+                place,
+                _cell(display_name(candidate, place)),
+                candidate.score,
+                candidate.label,
+                *(round(100 * part) for part in (parts.skills, parts.experience, parts.education)),
+                _cell(", ".join(candidate.missing_must_have)),
+                candidate.status,
+                source_name(candidate),
+            ]
+        )
+    return file.getvalue().encode("utf-8-sig")
+
+
+def _cell(text: str) -> str:
+    """A name such as "=HYPERLINK(...)" in a CV must not become a formula in the spreadsheet."""
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text

@@ -164,6 +164,11 @@ class AdminRepo:
         bucket = self._client.storage.from_(RESUME_BUCKET)
         return _run(lambda: bucket.download(file_path))
 
+    def signed_url(self, file_path: str, seconds: int) -> str:
+        """Return a link that opens the file for anyone who has it, until it expires."""
+        bucket = self._client.storage.from_(RESUME_BUCKET)
+        return _run(lambda: bucket.create_signed_url(file_path, seconds))["signedURL"]
+
     def profile_by_hash(self, file_hash: str) -> CandidateProfile | None:
         """Return the profile of any resume already parsed from the same file."""
         rows = _run(

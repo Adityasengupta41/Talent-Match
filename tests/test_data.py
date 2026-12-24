@@ -8,6 +8,7 @@ from samples import make_profile, make_rubric
 from supabase import PostgrestAPIError
 
 from talentmatch.core.models import Weights
+from talentmatch.db.admin import AdminRepo
 from talentmatch.db.client import CLIENT_KEY, current_user, sign_in
 from talentmatch.db.data import Data, DataError, JobDraft
 
@@ -183,6 +184,9 @@ RECRUITER_CALLS = [
     ("upload_bulk_file", b"file", "pdf"),
     ("insert_bulk_resume", "job", "path", "hash"),
     ("delete_bulk_resume", "id"),
+    ("job_matches", "job"),
+    ("set_match_status", "match", "shortlisted"),
+    ("cv_link", "resume"),
 ]
 
 
@@ -239,6 +243,35 @@ def test_bulk_files_belong_to_the_job_and_no_candidate() -> None:
     data.delete_bulk_resume(resume_id)
     assert set(data.my_bulk_hashes("job")) == {"read"}
     assert db.files == {}
+
+
+def test_the_status_is_the_only_thing_a_recruiter_writes_to_a_match() -> None:
+    data, db = make_data("recruiter")
+    db.tables["matches"].append({"id": "match", "status": "new", "score": 60})
+    data.set_match_status("match", "shortlisted")
+    assert db.writes == [("matches", [{"status": "shortlisted"}])]
+    assert db.tables["matches"] == [{"id": "match", "status": "shortlisted", "score": 60}]
+    with pytest.raises(DataError, match="no longer on your list"):
+        data.set_match_status("someone else's match", "shortlisted")
+
+
+def test_cv_link_is_signed_only_after_the_recruiters_own_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, db = make_data("recruiter")
+    asked: list[str] = []
+
+    def admin_repo() -> AdminRepo:
+        asked.append("admin")
+        return AdminRepo(db)
+
+    monkeypatch.setattr("talentmatch.db.data.get_admin_repo", admin_repo)
+    with pytest.raises(DataError, match="no longer available"):
+        data.cv_link("hidden by row-level security")
+    assert asked == []
+    row = add_cv(db)
+    assert row["file_path"] in data.cv_link(row["id"])
+    assert db.signed == [(row["file_path"], 300)]
 
 
 def test_applying_twice_makes_one_application() -> None:

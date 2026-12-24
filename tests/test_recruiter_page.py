@@ -1,13 +1,16 @@
 """The recruiter dashboard in AppTest, with the real data layer and pipeline over fakes."""
 
+import re
+
 import pytest
 import streamlit as st
-from samples import make_rubric
+from samples import make_profile, make_rubric
 from streamlit.testing.v1 import AppTest
 from test_candidate_page import Site, click, page_html, pdf, site  # noqa: F401
 
 from talentmatch.core.llm import LLMUnavailable
 from talentmatch.core.models import EducationLevel
+from talentmatch.db.admin import AdminRepo
 
 WEIGHTS = {"skills": 0.5, "experience": 0.3, "education": 0.2}
 
@@ -129,3 +132,88 @@ def test_resumes_are_added_and_a_second_upload_is_all_duplicates(desk: Site) -> 
     click(app, "Add to this job")
     assert list(app.dataframe[0].value["Result"]) == ["Duplicate"]
     assert len(desk.db.tables["resumes"]) == 1
+
+
+def add_candidate(desk: Site, job: str, name: str | None, skills: list[str], applied: bool) -> None:
+    person = f"user-{name}"
+    row = desk.db.defaults("resumes") | {
+        "candidate_id": person if applied else None,
+        "job_id": None if applied else job,
+        "uploaded_by": person,
+        "file_path": f"{person}/cv.pdf",
+        "file_hash": person,
+        "parsed": make_profile(*skills, name=name).model_dump(mode="json"),
+    }
+    desk.db.tables["resumes"].append(row)
+    if applied:
+        desk.db.tables["applications"].append({"candidate_id": person, "job_id": job})
+
+
+def names(app: AppTest) -> list[str]:
+    """The candidate cards from top to bottom. The first card head is the job's own."""
+    return re.findall(r'class="card-head"><div><h3>(.*?)</h3>', page_html(app))[1:]
+
+
+@pytest.fixture
+def ranked(desk: Site) -> Site:
+    job = desk.add_job("Nurse", ["triage", "charting"], raw_jd="text")
+    add_candidate(desk, job, "Asha", ["triage", "charting"], applied=True)
+    add_candidate(desk, job, None, ["triage"], applied=False)
+    for number in range(5):
+        add_candidate(desk, job, f"Other {number}", ["cooking"], applied=False)
+    return desk
+
+
+def test_opening_a_job_scores_and_ranks_applicants_and_uploads(ranked: Site) -> None:
+    app = click(ranked.open(), "Candidates")
+    assert not app.exception
+    assert names(app)[:2] == ["1. Asha", "2. Candidate #2"]
+    assert len(names(app)) == 5
+    html = page_html(app)
+    assert "Applied via TalentMatch" in html and "Uploaded by you" in html
+    assert "Text 1 of call 1." in html  # one batched call wrote all verdicts
+    assert ranked.llm.schemas == ["NotesReply"]
+    assert list(app.dataframe[0].value["#"]) == [6, 7]
+
+
+def test_the_number_of_cards_can_be_changed(ranked: Site) -> None:
+    app = click(ranked.open(), "Candidates")
+    app.segmented_control(key="top_count").set_value(3).run()
+    assert len(names(app)) == 3
+    assert list(app.dataframe[0].value["#"]) == [4, 5, 6, 7]
+
+
+def test_a_shortlist_survives_a_new_score_and_can_be_undone(ranked: Site) -> None:
+    app = click(ranked.open(), "Candidates")
+    app.toggle[0].set_value(True).run()
+    (match,) = [m for m in ranked.db.tables["matches"] if m["status"] == "shortlisted"]
+    assert match["resume_id"] == ranked.db.tables["resumes"][0]["id"]
+    ranked.db.tables["jobs"][0]["rubric"]["must_have_skills"] = ["triage"]
+    old_hash = match["breakdown"]["inputs_hash"]
+    click(app, "Re-score")
+    assert match["breakdown"]["inputs_hash"] != old_hash
+    assert match["status"] == "shortlisted" and app.toggle[0].value is True
+    app.toggle[0].set_value(False).run()
+    assert match["status"] == "new"
+
+
+def test_a_job_without_candidates_says_where_they_come_from(desk: Site) -> None:
+    desk.add_job("Nurse", ["triage"], raw_jd="text")
+    app = click(desk.open(), "Candidates")
+    assert "Upload resumes above" in app.info[0].value
+
+
+def test_only_weak_candidates_suggest_looser_must_haves(desk: Site) -> None:
+    job = desk.add_job("Nurse", ["triage", "charting"], raw_jd="text")
+    add_candidate(desk, job, "Asha", ["cooking"], applied=True)
+    app = click(desk.open(), "Candidates")
+    assert "too strict" in app.info[0].value
+
+
+def test_view_cv_offers_a_signed_link(ranked: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("talentmatch.db.data.get_admin_repo", lambda: AdminRepo(ranked.db))
+    app = click(ranked.open(), "Candidates")
+    assert ranked.db.signed == []
+    click(app, "View CV")
+    assert not app.exception
+    assert ranked.db.signed == [("user-Asha/cv.pdf", 300)]

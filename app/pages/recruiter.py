@@ -10,6 +10,7 @@ from talentmatch.ui.auth import require_role, sidebar_account
 from talentmatch.ui.bulk_upload import bulk_upload
 from talentmatch.ui.cards import my_job_card
 from talentmatch.ui.job_editor import job_editor, open_editor
+from talentmatch.ui.results_view import clear_results, results
 from talentmatch.ui.services import get_pipeline
 
 # The id of the job being edited, or NEW_JOB. Without it, the page shows the list of jobs.
@@ -40,6 +41,7 @@ def job_buttons(job: MyJob, data: Data) -> None:
     with st.container(horizontal=True):
         if st.button("Candidates", key=f"candidates-{job.id}", type="primary"):
             st.session_state[OPEN_KEY] = job.id
+            clear_results()
             st.rerun()
         if st.button("Edit", key=f"edit-{job.id}"):
             edit(job)
@@ -82,9 +84,12 @@ def candidates_view(data: Data, job_id: str) -> None:
         st.info("This job no longer exists.")
         return
     st.html(my_job_card(job))
-    if bulk_upload(data, job_id):
-        load_jobs.clear()
-        st.rerun()
+    with st.expander("Upload resumes", expanded=True):
+        if bulk_upload(data, job_id):
+            clear_results()
+            load_jobs.clear()
+            st.rerun()
+    results(data, job_id)
 
 
 def show_jobs() -> None:

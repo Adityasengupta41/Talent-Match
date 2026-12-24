@@ -9,12 +9,20 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 from supabase import StorageException
 
-from talentmatch.core.models import CandidateProfile, JobRubric, Label, MatchedSkill, Weights
+from talentmatch.core.models import (
+    CandidateProfile,
+    ComponentScores,
+    JobRubric,
+    Label,
+    MatchedSkill,
+    Weights,
+)
+from talentmatch.db.admin import get_admin_repo
 from talentmatch.db.client import (
     QUERY_ERRORS,
     USER_KEY,
@@ -37,6 +45,7 @@ CONTENT_TYPES = {
 }
 ALREADY_EXISTS = "23505"
 NOT_ALLOWED = "42501"
+CV_LINK_SECONDS = 5 * 60
 UNREACHABLE = "We could not reach the database. Try again in a minute."
 
 
@@ -101,6 +110,28 @@ class MyJob:
 class BulkFile:
     resume_id: str
     is_read: bool  # False if the upload was interrupted before the file was parsed
+
+
+MatchStatus = Literal["new", "shortlisted", "rejected"]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """How one resume fits one of my jobs."""
+
+    match_id: str
+    resume_id: str
+    name: str | None
+    applied: bool  # False for my own bulk upload
+    score: float
+    label: Label
+    components: ComponentScores
+    must_have_multiplier: float
+    matched_skills: list[MatchedSkill]
+    missing_must_have: list[str]
+    missing_nice_to_have: list[str]
+    verdict: str
+    status: MatchStatus
 
 
 class Data:
@@ -300,6 +331,40 @@ class Data:
         self.require_role("recruiter")
         self._delete_resume(resume_id)
 
+    def job_matches(self, job_id: str) -> list[Candidate]:
+        """Return a job's candidates, best first, in the order in which verdicts are written."""
+        self.require_role("recruiter")
+        rows = _run(
+            self._client.table("matches")
+            .select(
+                "id, resume_id, score, label, breakdown, matched_skills, missing_skills, verdict, "
+                "status, resumes(candidate_id, name:parsed->personal->>name)"
+            )
+            .eq("job_id", job_id)
+            .execute
+        )
+        return sorted(_readable(rows, _candidate), key=lambda c: (-c.score, c.resume_id))
+
+    def set_match_status(self, match_id: str, status: MatchStatus) -> None:
+        self.require_role("recruiter")
+        query = self._client.table("matches").update({"status": status}).eq("id", match_id)
+        # Row-level security hides a refused update as "no rows changed".
+        if not _run(query.execute):
+            raise DataError("This candidate is no longer on your list.")
+
+    def cv_link(self, resume_id: str) -> str:
+        """Return a link to the CV that works for 5 minutes.
+
+        The user's own client looks the file up, so row-level security decides who may see it.
+        Only then does the admin client, which could open any file, sign a link to it.
+        """
+        self.require_role("recruiter")
+        query = self._client.table("resumes").select("file_path").eq("id", resume_id)
+        rows = _run(query.execute)
+        if not rows:
+            raise DataError("This CV is no longer available to you.")
+        return get_admin_repo().signed_url(rows[0]["file_path"], CV_LINK_SECONDS)
+
     def _update_own_job(self, job_id: str, values: dict[str, Any]) -> None:
         query = self._client.table("jobs").update(values).eq("id", job_id)
         # Row-level security hides a refused update as "no rows changed".
@@ -400,6 +465,25 @@ def _my_job(row: dict[str, Any]) -> MyJob:
         is_open=row["is_open"],
         created_at=datetime.fromisoformat(row["created_at"]),
         candidates=row["matches"][0]["count"],
+    )
+
+
+def _candidate(row: dict[str, Any]) -> Candidate:
+    resume = row["resumes"] or {}
+    return Candidate(
+        match_id=row["id"],
+        resume_id=row["resume_id"],
+        name=resume.get("name"),
+        applied=resume.get("candidate_id") is not None,
+        score=row["score"],
+        label=row["label"],
+        components=ComponentScores.model_validate(row["breakdown"]["components"]),
+        must_have_multiplier=row["breakdown"]["must_have_multiplier"],
+        matched_skills=[MatchedSkill.model_validate(skill) for skill in row["matched_skills"]],
+        missing_must_have=row["missing_skills"]["must_have"],
+        missing_nice_to_have=row["missing_skills"]["nice_to_have"],
+        verdict=row["verdict"] or "",
+        status=row["status"],
     )
 
 
