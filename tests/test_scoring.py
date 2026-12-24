@@ -20,6 +20,7 @@ from talentmatch.core.models import (
 from talentmatch.core.scoring import (
     best_evidence,
     inputs_hash,
+    is_demonstrated,
     is_list_quote,
     label_for,
     score,
@@ -62,7 +63,7 @@ class OrthogonalModel:
         return [[float(self._seen.index(text) == n) for n in range(9)] for text in documents]
 
 
-def skill(name: str, *, learning: bool = False, section: Section = "skills") -> Skill:
+def skill(name: str, *, learning: bool = False, section: Section = "experience") -> Skill:
     quote = Evidence(quote=f"Did {name}", section=section)
     return Skill(name=name, evidence=[quote], learning=learning)
 
@@ -113,7 +114,8 @@ def test_a_similar_skill_matches_and_a_less_similar_one_does_not() -> None:
             "alias": None,
             "similarity": 0.8,
             "quote": "Did account books",
-            "section": "skills",
+            "section": "experience",
+            "demonstrated": True,
         }
     ]
     far = score(profile(skill("simple sums")), job, Weights(), EMBEDDER)
@@ -132,6 +134,32 @@ def test_a_similar_skill_earns_half_the_credit_and_half_the_penalty() -> None:
     nice = score(owned, rubric(["triage"], ["ledger keeping"]), Weights(), EMBEDDER)
     assert nice.components.skills == pytest.approx(2.5 / 3)
     assert nice.must_have_multiplier == 1
+
+
+@pytest.mark.parametrize("section", ["skills", "courses", "certifications"])
+def test_a_listed_skill_earns_half_the_credit_without_a_penalty(section: Section) -> None:
+    job = rubric(["triage", "Excel"])
+    result = score(
+        profile(skill("triage", section=section), skill("Excel")), job, Weights(), EMBEDDER
+    )
+    assert [match.demonstrated for match in result.matched_skills] == [False, True]
+    assert result.components.skills == 0.75
+    assert (result.must_have_multiplier, result.missing_must_have) == (1, [])
+
+
+def test_a_similar_skill_that_is_only_listed_earns_a_quarter() -> None:
+    owned = profile(skill("account books", section="skills"))
+    result = score(owned, rubric(["ledger keeping"]), Weights(), EMBEDDER)
+    assert result.components.skills == 0.25
+    assert result.must_have_multiplier == 0.875
+
+
+def test_one_use_is_enough_to_demonstrate_a_skill() -> None:
+    listed = Evidence(quote="Excel", section="skills")
+    list_in_a_project = Evidence(quote="Excel, Word, Outlook", section="projects")
+    used = Evidence(quote="Wrote the ward rota in Excel", section="experience")
+    assert not is_demonstrated(Skill(name="Excel", evidence=[listed, list_in_a_project]))
+    assert is_demonstrated(Skill(name="Excel", evidence=[listed, used]))
 
 
 def test_first_aid_cannot_clear_both_wound_care_and_life_support() -> None:
@@ -449,10 +477,12 @@ def test_the_best_quote_shows_use_rather_than_a_list() -> None:
     listed = Evidence(quote="Programming: Python", section="skills")
     project = Evidence(quote="Built a pricing model in Python", section="projects")
     work = Evidence(quote="Wrote Python reports for the bank", section="experience")
+    summary = Evidence(quote="Analyst who works in Python daily", section="summary")
     for evidence, best in [
         ([listed, course, project, work], work),
         ([listed, course, project], project),
         ([listed, course], listed),
+        ([listed, summary], summary),
     ]:
         assert best_evidence(Skill(name="Python", evidence=evidence)) == best
 

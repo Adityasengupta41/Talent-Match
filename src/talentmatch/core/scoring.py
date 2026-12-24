@@ -25,7 +25,7 @@ from talentmatch.core.models import (
 )
 
 # Raise this with every change that can alter a result. Stored matches are then scored again.
-SCORING_VERSION = "4"
+SCORING_VERSION = "5"
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class ScoringConfig:
     # A similar phrase is weaker proof than the name: half the credit, half the penalty.
     similar_credit: float = 0.5
     similar_must_have_factor: float = 0.875
+    listed_credit: float = 0.5  # for a skill that is only listed; the must-have penalty stays off
     one_level_below: float = 0.5
     internship_share: float = 0.5  # of a month at work, unless the job counts internships in full
     apply_from: float = 75.0
@@ -50,6 +51,7 @@ class ScoringConfig:
 
 
 CONFIG = ScoringConfig()
+LIST_SECTIONS = frozenset(["skills", "courses", "certifications"])
 YEAR_MONTH = re.compile(r"(\d{4})(?:-(\d{1,2}))?")
 SEPARATORS = re.compile(r"[\s\-\u2010-\u2015_/]+")
 GENERIC_ENDINGS = frozenset(
@@ -203,6 +205,7 @@ def _matched_skill(
         similarity=None if similarity is None else round(similarity, 3),
         quote=evidence.quote,
         section=evidence.section,
+        demonstrated=is_demonstrated(skill),
     )
 
 
@@ -240,7 +243,8 @@ def _skills_component(rubric: JobRubric, matches: Mapping[str, MatchedSkill]) ->
     def credit(name: str) -> float:
         if name not in matches:
             return 0.0
-        return CONFIG.similar_credit if matches[name].similar_to else 1.0
+        similar = CONFIG.similar_credit if matches[name].similar_to else 1.0
+        return similar * (1.0 if matches[name].demonstrated else CONFIG.listed_credit)
 
     must, nice = rubric.must_have_skills, rubric.nice_to_have_skills
     if not must + nice:
@@ -303,14 +307,23 @@ def _education_component(level: EducationLevel, required: EducationLevel) -> flo
 
 
 def best_evidence(skill: Skill) -> Evidence:
-    """Prefer proof of use: work experience, then projects, then any list or other mention."""
+    """Prefer proof of use: work experience, then projects, then other mentions, then lists."""
 
     def rank(evidence: Evidence) -> int:
-        if is_list_quote(evidence.quote):
-            return 2
+        if _is_only_listed(evidence):
+            return 3
         return {"experience": 0, "projects": 1}.get(evidence.section, 2)
 
     return min(skill.evidence, key=rank)
+
+
+def is_demonstrated(skill: Skill) -> bool:
+    """Tell a skill the resume shows in use from one it only lists."""
+    return not all(map(_is_only_listed, skill.evidence))
+
+
+def _is_only_listed(evidence: Evidence) -> bool:
+    return evidence.section in LIST_SECTIONS or is_list_quote(evidence.quote)
 
 
 def is_list_quote(quote: str) -> bool:

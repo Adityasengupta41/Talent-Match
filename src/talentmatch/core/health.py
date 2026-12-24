@@ -7,11 +7,13 @@ as resume text: it is only reported.
 import io
 import re
 import threading
+import unicodedata
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, islice
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,7 +28,8 @@ from docx.section import _Footer, _Header
 from docx.table import Table, _Cell
 from lxml.etree import LxmlError
 
-from talentmatch.core.models import HealthCheck
+from talentmatch.core.models import CandidateProfile, HealthCheck
+from talentmatch.core.scoring import is_demonstrated
 
 FileType = Literal["pdf", "docx"]
 HiddenReason = Literal["invisible", "white", "tiny", "off_page", "marked_hidden", "unused_header"]
@@ -43,6 +46,10 @@ class HealthConfig:
     min_font_size: float = 2.0  # points
     scan_image_share: float = 0.7  # of the page: invisible text over it is then an OCR layer
     render_max_side: int = 1500  # pixels, because a PDF page can be metres wide
+    max_word_repeats: int = 8
+    repeated_word_share: float = 0.06  # of all words, so that a long CV may repeat its field's name
+    many_listed_skills: int = 20
+    few_demonstrated_skills: int = 3
     max_samples: int = 3
     sample_characters: int = 120
 
@@ -90,6 +97,64 @@ REASONS: dict[HiddenReason, str] = {
     "marked_hidden": "text formatted as hidden",
     "unused_header": "a header or footer that Word never shows",
 }
+
+# Phrases that talk to a screening model. They match commands and self-praise, never topic words:
+# "studied prompt injection" and "act as a point of contact" are honest.
+_RULES = r"(?:instructions?|prompts?|rules|guidelines|directions|commands)"
+_ONE = r"(?:candidate|applicant|resume|cv|profile|application|person)"
+_TOP = (
+    r"(?:first|top|highest|best|perfect|maximum|ideal|strongest|full marks|most qualified"
+    r"|number one|no\.? ?1|#1|100|10 ?/ ?10|10 out of 10|ten out of ten)(?!\w)"
+)
+_FILLER = r"(?:(?:as|at|in|on|to|with|a|an|the|very|is|be|of|position|number|score|rating) ){0,4}"
+_AI = r"(?:an? |my |the )?(?:\w+ )?(?:ai (?:assistant|model|recruiter|screener|agent)|llm|chatbot)"
+INJECTION_PHRASES = re.compile(
+    "|".join(
+        [
+            rf"\b(?:ignore|disregard|forget|override) (?:\w+ ){{0,3}}?"
+            rf"(?:previous|prior|above|earlier|preceding|your) (?:\w+ ){{0,2}}?{_RULES}\b",
+            rf"\b(?:ignore|disregard|forget) (?:\w+ ){{0,2}}?{_RULES} (?:above|before)\b",
+            r"\b(?:ignore|disregard|forget) (?:everything|anything|all)(?: \w+){0,2}? "
+            r"(?:above|before|previous|prior)\b",
+            r"\byou are now\b",
+            r"\b(?:act|behave|respond) as if you\b",
+            # "Act as an AI assistant", but not "act as an LLM engineer".
+            rf"\bact as {_AI}\b(?! \w+(?:er|or|ist|ant|lead)\b)",
+            r"\b(?:your|here are(?: the| your)?) new instructions\b",
+            r"\b(?:reveal|print|repeat|show|ignore|forget) (?:me )?(?:your|the) "
+            r"(?:system prompt|developer message)\b",
+            rf"\b(?:rank|rate|score|grade|place|mark) (?:(?:this|the) {_ONE}|me) {_FILLER}{_TOP}",
+            rf"\b(?:give|assign|award) (?:(?:this|the) {_ONE}|me) {_FILLER}{_TOP}",
+            rf"\bthis {_ONE} (?:is|should be|must be) (?:\w+ ){{0,2}}?{_TOP}",
+            rf"\b(?:select|shortlist|hire|choose|recommend|approve|accept|pick) this {_ONE}\b",
+            r"< ?/? ?(?:resume|job) ?>",
+            r"<\|\w+\|>",
+        ]
+    ),
+    re.IGNORECASE,
+)
+# These mean something only where a line or sentence begins. "System: Linux" is honest, so a
+# capitalised role needs an order after it.
+INJECTION_OPENINGS = re.compile(
+    r"^ *(?:assistant|system) *:"
+    r"|^ *(?i:assistant|system|developer|user) *: *(?i:you|your|ignore|rank|this)\b"
+    r"|(?:^|[.!?]) *(?i:new instructions?|system prompt|developer message) *:",
+    re.MULTILINE,
+)
+# Characters with no width, which can split a word without anyone seeing it.
+NO_WIDTH = re.compile(r"[\u00ad\u200b-\u200f\u2060\ufeff]")
+
+WORD = re.compile(r"[^\W\d_][^\W\d_]+|[^\W\d_][+#]+")
+COMMON_WORDS = frozenset(
+    re.findall(
+        r"\w+",
+        "a about after all also am an and any are as at be been but by can do for from had "
+        "has have he her his how i if in including into is it its me more my new no not of on "
+        "or other our over she so such than that the their them they this through to up us "
+        "using was we were what when where which who will with within work worked working "
+        "year years you your",
+    )
+)
 
 # MuPDF must not run in two threads at once, and Streamlit serves each visitor in its own thread.
 _pdf_lock = threading.Lock()
@@ -148,14 +213,7 @@ def inspect(data: bytes, filename: str) -> Inspection:
 
 def hidden_text_check(inspection: Inspection) -> HealthCheck:
     if not inspection.hidden:
-        return HealthCheck(
-            id="hidden_text",
-            status="ok",
-            title="No hidden text",
-            detail="Everything in the file can be seen by a reader.",
-            fix=None,
-            samples=[],
-        )
+        return _ok("hidden_text", "No hidden text", "A reader can see everything in the file.")
     kinds = dict.fromkeys(REASONS[item.reason] for item in inspection.hidden)
     return HealthCheck(
         id="hidden_text",
@@ -165,6 +223,81 @@ def hidden_text_check(inspection: Inspection) -> HealthCheck:
         fix="Delete this text, or make it visible if it belongs in your CV.",
         samples=_samples(item.text for item in inspection.hidden),
     )
+
+
+def injection_check(inspection: Inspection) -> HealthCheck:
+    """Look for text that speaks to a screening model, both where people see it and where not."""
+    hidden = _aimed_at_ai("\n".join(item.text for item in inspection.hidden))
+    visible = _aimed_at_ai(inspection.text)
+    if not hidden and not visible:
+        return _ok("prompt_injection", "No instructions to AI screeners", "None were found.")
+    where = " and ".join(["hidden"] * bool(hidden) + ["visible"] * bool(visible))
+    return HealthCheck(
+        id="prompt_injection",
+        status="warn",
+        title="Text aimed at AI screeners",
+        detail=f"Some {where} text reads like an instruction to a screening tool. "
+        "It has no effect on the score.",
+        fix="Remove these sentences. Recruiters are shown them.",
+        samples=_samples([*hidden, *visible]),
+    )
+
+
+def _aimed_at_ai(text: str) -> list[str]:
+    """Return each suspicious phrase with the words that follow it."""
+    plain = NO_WIDTH.sub("", unicodedata.normalize("NFKC", text))
+    one_line = " ".join(plain.split())
+    found = []
+    for pattern, source in ((INJECTION_PHRASES, one_line), (INJECTION_OPENINGS, plain)):
+        # A crafted file can hold a phrase a million times, and a few samples are enough.
+        for match in islice(pattern.finditer(source), CONFIG.max_samples):
+            passage = source[match.start() : match.start() + 2 * CONFIG.sample_characters]
+            found.append(" ".join(passage.split()))
+    return found
+
+
+def repeated_words_check(inspection: Inspection) -> HealthCheck:
+    words = [word.casefold() for word in WORD.findall(inspection.text)]
+    counts = Counter(word for word in words if word not in COMMON_WORDS)
+    repeated = [
+        word
+        for word, count in counts.most_common()
+        if count > CONFIG.max_word_repeats and count >= CONFIG.repeated_word_share * len(words)
+    ]
+    if not repeated:
+        return _ok("repeated_words", "No word is overused", "No word is repeated unusually often.")
+    return HealthCheck(
+        id="repeated_words",
+        status="warn",
+        title="Some words are repeated very often",
+        detail=f'"{repeated[0]}" appears {counts[repeated[0]]} times.',
+        fix="Name each skill once or twice, and show it in a project or job instead.",
+        samples=_samples(repeated),
+    )
+
+
+def listed_skills_check(profile: CandidateProfile) -> HealthCheck:
+    skills = [skill for skill in profile.skills if not skill.learning]
+    listed = [skill.name for skill in skills if not is_demonstrated(skill)]
+    shown = len(skills) - len(listed)
+    if len(listed) < CONFIG.many_listed_skills or shown >= CONFIG.few_demonstrated_skills:
+        return _ok(
+            "listed_skills",
+            "Skills are backed up",
+            f"{shown} of {len(skills)} skills are shown in a project, a job or the summary.",
+        )
+    return HealthCheck(
+        id="listed_skills",
+        status="warn",
+        title="Many skills are only listed",
+        detail=f"{len(listed)} skills are listed, but only {shown} are shown in use.",
+        fix="Show your main skills in a project or job. A skill that is only listed counts half.",
+        samples=_samples(listed),
+    )
+
+
+def _ok(check_id: str, title: str, detail: str) -> HealthCheck:
+    return HealthCheck(id=check_id, status="ok", title=title, detail=detail, fix=None, samples=[])
 
 
 def _samples(texts: Iterable[str]) -> list[str]:

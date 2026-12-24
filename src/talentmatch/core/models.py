@@ -120,6 +120,7 @@ class MatchedSkill(BaseModel):
     similarity: float | None  # only for phrase matches
     quote: str
     section: Section
+    demonstrated: bool  # shown in use, not only listed
 
     @property
     def similar_to(self) -> str | None:
