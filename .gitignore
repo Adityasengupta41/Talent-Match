@@ -34,3 +34,6 @@ uploads/
 
 # Claude Code personal settings
 .claude/settings.local.json
+
+# personal CVs for local testing (never commit)
+seed/private/

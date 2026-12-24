@@ -17,6 +17,7 @@ class Evidence(BaseModel):
 class Skill(BaseModel):
     name: str
     evidence: list[Evidence]
+    learning: bool = False  # still being learned, so scoring must not count it as a match
 
 
 class PersonalInfo(BaseModel):
@@ -46,6 +47,7 @@ class CandidateProfile(BaseModel):
     skills: list[Skill]
     total_years_experience: float  # 0 for students
     education_level: EducationLevel
+    education_in_progress: bool = False  # education_level is then the degree being studied
     titles: list[str]
     summary: str  # 1-2 sentences
 

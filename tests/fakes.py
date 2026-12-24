@@ -1,7 +1,9 @@
-"""A stand-in for the Supabase client. It records calls and never touches the network."""
+"""Stand-ins for Supabase and the LLM. They record calls and never touch the network."""
 
 from types import SimpleNamespace
 from typing import Any
+
+from pydantic import BaseModel
 
 
 class FakeQuery:
@@ -76,3 +78,17 @@ class FakeSupabase:
 
     def table(self, name: str) -> FakeQuery:
         return FakeQuery(self, name)
+
+
+class FakeLLM:
+    """Gives a fixed reply, or raises a fixed error, and records what it was asked."""
+
+    def __init__(self, reply: dict[str, Any] | Exception) -> None:
+        self.calls: list[SimpleNamespace] = []
+        self._reply = reply
+
+    def complete_json(self, system: str, user: str, schema: type[BaseModel]) -> BaseModel:
+        self.calls.append(SimpleNamespace(system=system, user=user, schema=schema))
+        if isinstance(self._reply, Exception):
+            raise self._reply
+        return schema.model_validate(self._reply)

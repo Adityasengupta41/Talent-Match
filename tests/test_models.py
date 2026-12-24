@@ -63,6 +63,20 @@ def test_profile_survives_saving_and_keeps_personal_details_apart() -> None:
     assert "KIIT" not in blind
 
 
+def test_profiles_saved_before_the_progress_flags_still_load() -> None:
+    assert Skill.model_validate({"name": "SQL", "evidence": []}).learning is False
+    saved = {
+        "personal": dict.fromkeys(("name", "email", "phone", "location"))
+        | {"links": [], "colleges": []},
+        "skills": [],
+        "total_years_experience": 0,
+        "education_level": 3,
+        "titles": [],
+        "summary": "",
+    }
+    assert CandidateProfile.model_validate(saved).education_in_progress is False
+
+
 def test_unknown_section_is_refused() -> None:
     with pytest.raises(ValidationError):
         Evidence(quote="Wrote SQL", section="hobbies")
