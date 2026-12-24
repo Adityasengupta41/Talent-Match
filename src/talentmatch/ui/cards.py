@@ -1,0 +1,63 @@
+"""HTML for the cards on both dashboards.
+
+Every text comes from a CV, a job or a model, so each one is escaped here before it is shown.
+"""
+
+from collections.abc import Iterable, Sequence
+from html import escape
+
+from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence
+from talentmatch.core.scoring import years_of_experience
+
+EDUCATION_NAMES = {
+    EducationLevel.NONE: "Not stated",
+    EducationLevel.HIGH_SCHOOL: "High school",
+    EducationLevel.DIPLOMA: "Diploma",
+    EducationLevel.BACHELOR: "Bachelor's degree",
+    EducationLevel.MASTER: "Master's degree",
+    EducationLevel.PHD: "PhD",
+}
+
+
+def chip(label: str, kind: str = "plain") -> str:
+    return f'<span class="chip chip-{kind}">{escape(label)}</span>'
+
+
+def evidence_chip(label: str, evidence: Iterable[Evidence], kind: str = "plain") -> str:
+    """A chip that opens on click to show the words in the CV that prove it."""
+    quotes = "".join(
+        f'<div class="quote">“{escape(item.quote)}”<span>{item.section.capitalize()}</span></div>'
+        for item in evidence
+    )
+    return f'<details class="chip chip-{kind}"><summary>{escape(label)}</summary>{quotes}</details>'
+
+
+def chip_row(title: str, chips: Sequence[str], empty: str = "") -> str:
+    """A titled row of chips. Without chips it shows `empty`, or nothing at all."""
+    if not chips and not empty:
+        return ""
+    body = "".join(chips) or f'<span class="muted">{escape(empty)}</span>'
+    return f'<div class="chip-title">{escape(title)}</div><div class="chips">{body}</div>'
+
+
+def profile_card(profile: CandidateProfile) -> str:
+    years = years_of_experience(profile, internships_count=True)
+    education = EDUCATION_NAMES[profile.education_level]
+    if profile.education_in_progress:
+        education += " (in progress)"
+    facts = [
+        ("Experience, internships included", f"{years:.1f} years"),
+        ("Education", education),
+        ("Titles", ", ".join(profile.titles) or "None found"),
+    ]
+    rows = "".join(
+        f"<div><span>{name}</span><strong>{escape(value)}</strong></div>" for name, value in facts
+    )
+    known = [evidence_chip(s.name, s.evidence) for s in profile.skills if not s.learning]
+    learning = [evidence_chip(s.name, s.evidence, "nice") for s in profile.skills if s.learning]
+    return (
+        f'<div class="card"><h3>{escape(profile.personal.name or "Your profile")}</h3>'
+        f'<div class="facts">{rows}</div>'
+        f"{chip_row('Skills (click one to see the proof)', known, 'No skills found')}"
+        f"{chip_row('Still learning', learning)}</div>"
+    )

@@ -65,8 +65,10 @@ class Pipeline:
         self._embedder = embedder
         self._now = now
 
-    def process_resume(self, resume_id: str) -> None:
-        """Read an uploaded file and store its profile.
+    def process_resume(
+        self, resume_id: str, on_text_read: Callable[[], None] = lambda: None
+    ) -> None:
+        """Read an uploaded file and store its profile. `on_text_read` lets a page show progress.
 
         Raises an ExtractError, ParseFailed or DataError, all with a plain message, and then
         stores nothing.
@@ -80,6 +82,7 @@ class Pipeline:
         # whose hash they know, or let them plant a false profile for someone else's file.
         if extracted.sha256 != file.file_hash:
             raise CorruptFile("The file changed during the upload. Please upload it again.")
+        on_text_read()
         profile = self._repo.profile_by_hash(extracted.sha256)
         if profile is None:
             profile = parse_resume(extracted.text, self._llm)

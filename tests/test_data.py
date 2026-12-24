@@ -2,7 +2,9 @@ from typing import Any
 
 import httpx
 import pytest
-from fakes import FakeSupabase
+from fakes import FakeSupabase, MemorySupabase
+from samples import make_profile
+from supabase import PostgrestAPIError
 
 from talentmatch.db.client import CLIENT_KEY, current_user, sign_in
 from talentmatch.db.data import Data, DataError
@@ -71,3 +73,102 @@ def test_failed_or_refused_queries_give_a_plain_message() -> None:
             action()
         assert "raw detail" not in str(caught.value)
     assert current_user(state).full_name == "Asha Rao"
+
+
+ME = "id-of-asha@example.com"
+
+
+def make_data(role: str) -> tuple[Data, MemorySupabase]:
+    state = logged_in(role)
+    return Data(state), state[CLIENT_KEY].memory
+
+
+def add_cv(db: MemorySupabase, **changes: Any) -> dict[str, Any]:
+    row = db.defaults("resumes") | {
+        "candidate_id": ME,
+        "uploaded_by": ME,
+        "job_id": None,
+        "file_path": f"{ME}/old.pdf",
+        "file_hash": "old-hash",
+        "parsed": make_profile("SQL").model_dump(mode="json"),
+    }
+    db.tables["resumes"].append(row | changes)
+    return db.tables["resumes"][-1]
+
+
+def test_a_cv_is_stored_in_the_own_folder_with_only_the_allowed_columns() -> None:
+    data, db = make_data("candidate")
+    path = data.upload_my_file(b"file", "pdf")
+    assert path.startswith(f"{ME}/") and path.endswith(".pdf")
+    assert db.files == {path: b"file"}
+    assert data.insert_my_resume(path, "hash") == db.tables["resumes"][0]["id"]
+    assert db.writes == [
+        (
+            "resumes",
+            [
+                {
+                    "candidate_id": ME,
+                    "uploaded_by": ME,
+                    "job_id": None,
+                    "file_path": path,
+                    "file_hash": "hash",
+                }
+            ],
+        )
+    ]
+
+
+def test_a_file_whose_row_is_refused_is_removed_again() -> None:
+    data, db = make_data("candidate")
+    path = data.upload_my_file(b"file", "pdf")
+    db.error = PostgrestAPIError({"code": "42501", "message": "raw detail"})
+    with pytest.raises(DataError) as caught:
+        data.insert_my_resume(path, "hash")
+    assert "raw detail" not in str(caught.value)
+    assert db.files == {}
+
+
+def test_my_resume_is_the_newest_one_that_was_read() -> None:
+    data, db = make_data("candidate")
+    assert data.my_resume() is None
+    add_cv(db)
+    newest = add_cv(db, file_hash="new-hash")
+    unread = add_cv(db, parsed=None)
+    add_cv(db, candidate_id="someone-else")
+    assert data.my_resume().file_hash == "new-hash"
+    assert data.my_resume_ids()[1:] == [newest["id"], unread["id"]]
+
+
+def test_deleting_a_cv_removes_the_row_and_the_file_but_never_another_users() -> None:
+    data, db = make_data("candidate")
+    mine = add_cv(db)
+    other = add_cv(db, uploaded_by="someone-else", file_path="someone-else/cv.pdf")
+    db.files = {mine["file_path"]: b"mine", other["file_path"]: b"other"}
+    data.delete_my_resume(mine["id"])
+    data.delete_my_resume(other["id"])
+    assert db.tables["resumes"] == [other]
+    assert db.files == {other["file_path"]: b"other"}
+
+
+CANDIDATE_CALLS = [
+    ("my_resume",),
+    ("my_resume_ids",),
+    ("upload_my_file", b"file", "pdf"),
+    ("insert_my_resume", "path", "hash"),
+    ("delete_my_resume", "id"),
+]
+
+
+@pytest.mark.parametrize("call", CANDIDATE_CALLS, ids=lambda call: call[0])
+def test_a_recruiter_cannot_use_candidate_methods(call: tuple[Any, ...]) -> None:
+    data, _ = make_data("recruiter")
+    with pytest.raises(PermissionError, match="Only a candidate"):
+        getattr(data, call[0])(*call[1:])
+
+
+def test_a_login_that_ended_stops_the_next_call() -> None:
+    state = logged_in("candidate")
+    data = Data(state)
+    state[CLIENT_KEY].auth.session = None
+    with pytest.raises(PermissionError, match="log in again"):
+        data.my_resume()
