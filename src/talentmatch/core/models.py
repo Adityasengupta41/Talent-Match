@@ -147,3 +147,23 @@ class MatchResult(BaseModel):
     job_lists_no_skills: bool  # the skills component is then 1.0 for everyone
     education_in_progress: bool
     inputs_hash: str
+
+
+CheckStatus = Literal["ok", "warn", "fail"]
+
+
+class HealthCheck(BaseModel):
+    id: str  # stable, such as "hidden_text" or "two_columns"
+    status: CheckStatus
+    title: str  # short, for the checklist
+    detail: str  # what was found, in plain words
+    fix: str | None  # what the candidate can do; None when the status is ok
+    samples: list[str]  # up to 3 short examples of the text involved
+
+
+class HealthReport(BaseModel):
+    version: str  # HEALTH_VERSION, so old reports can be made again
+    checks: list[HealthCheck]
+    hidden_text_removed: bool
+    injection_suspected: bool
+    parse_confidence: Literal["high", "medium", "low"]

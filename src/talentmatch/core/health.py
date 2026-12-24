@@ -1,0 +1,595 @@
+"""Reads a resume file once: the text a person can see, and the text hidden from them.
+
+Everything here is decided by code, so it costs no LLM call. Hidden text never leaves this module
+as resume text: it is only reported.
+"""
+
+import io
+import re
+import threading
+import zipfile
+import zlib
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from itertools import groupby
+from pathlib import Path
+from typing import Any, Literal
+
+import docx
+import numpy as np
+import pymupdf
+from docx.document import Document
+from docx.opc.exceptions import OpcError
+from docx.oxml.ns import qn
+from docx.oxml.xmlchemy import BaseOxmlElement
+from docx.section import _Footer, _Header
+from docx.table import Table, _Cell
+from lxml.etree import LxmlError
+
+from talentmatch.core.models import HealthCheck
+
+FileType = Literal["pdf", "docx"]
+HiddenReason = Literal["invisible", "white", "tiny", "off_page", "marked_hidden", "unused_header"]
+
+# Raise this with every change that can alter a report. Stored reports are then made again.
+HEALTH_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class HealthConfig:
+    near_white: int = 240  # of 255, in each colour channel
+    dark_background: int = 200  # of 255: white text stands out on anything this dark or darker
+    dark_share: float = 0.5  # of the area around white text; black letters nearby cover far less
+    min_font_size: float = 2.0  # points
+    scan_image_share: float = 0.7  # of the page: invisible text over it is then an OCR layer
+    render_max_side: int = 1500  # pixels, because a PDF page can be metres wide
+    max_samples: int = 3
+    sample_characters: int = 120
+
+
+CONFIG = HealthConfig()
+
+MAX_FILE_BYTES = 5 * 1024 * 1024
+# A small DOCX can unpack to gigabytes, and the live server has 512 MB of memory.
+MAX_UNPACKED_BYTES = 25 * 1024 * 1024
+# The PDF format allows a little junk before the header.
+PDF_HEADER_WINDOW = 1024
+
+# Without this, "fi" and "ffi" can come out as one joined character and never match a quote.
+PDF_TEXT_FLAGS = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+# How MuPDF says that a character was filled, outlined or used as a stencil for a picture.
+PDF_DRAWN = 16 | 32 | 64
+# Postgres refuses text that contains NUL characters.
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+
+FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+SHAPE = "{http://schemas.microsoft.com/office/word/2010/wordprocessingShape}"
+DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+ANCHOR_TAG = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}anchor"
+SHADING_TAG = qn("w:shd")
+RUN_PROPERTIES = tuple(map(qn, ("w:vanish", "w:specVanish", "w:color", "w:sz")))
+
+PDF_ERRORS = (RuntimeError, ValueError, pymupdf.mupdf.FzErrorBase)
+DOCX_ERRORS = (
+    zipfile.BadZipFile,
+    zlib.error,
+    OpcError,
+    LxmlError,
+    KeyError,
+    AttributeError,  # python-docx assumes parts that a damaged file may lack
+    ValueError,
+    RuntimeError,
+    EOFError,
+)
+
+REASONS: dict[HiddenReason, str] = {
+    "invisible": "invisible text",
+    "white": "white text on a light background",
+    "tiny": "text too small to read",
+    "off_page": "text outside the page",
+    "marked_hidden": "text formatted as hidden",
+    "unused_header": "a header or footer that Word never shows",
+}
+
+# MuPDF must not run in two threads at once, and Streamlit serves each visitor in its own thread.
+_pdf_lock = threading.Lock()
+
+
+class ExtractError(Exception):
+    """The file cannot be used. The message is plain and safe to show to a visitor."""
+
+
+class UnsupportedFile(ExtractError):
+    pass
+
+
+class FileTooLarge(ExtractError):
+    pass
+
+
+class CorruptFile(ExtractError):
+    pass
+
+
+class NoTextFound(ExtractError):
+    pass
+
+
+@dataclass(frozen=True)
+class HiddenText:
+    text: str
+    reason: HiddenReason
+
+
+@dataclass(frozen=True)
+class Inspection:
+    text: str  # only what a person can see
+    hidden: list[HiddenText]
+    page_count: int | None  # None for DOCX, which does not store its page count
+    file_type: FileType
+
+
+@dataclass(frozen=True)
+class _Piece:
+    """A hidden bit of one line. Pieces that belong together become one HiddenText."""
+
+    text: str
+    reason: HiddenReason
+    line: int
+
+
+def inspect(data: bytes, filename: str) -> Inspection:
+    """Split a file into visible and hidden text. Raises an ExtractError if it cannot be read."""
+    file_type = _check_file(data, filename)
+    if file_type == "pdf":
+        return _read_pdf(data)
+    return _read_docx(data)
+
+
+def hidden_text_check(inspection: Inspection) -> HealthCheck:
+    if not inspection.hidden:
+        return HealthCheck(
+            id="hidden_text",
+            status="ok",
+            title="No hidden text",
+            detail="Everything in the file can be seen by a reader.",
+            fix=None,
+            samples=[],
+        )
+    kinds = dict.fromkeys(REASONS[item.reason] for item in inspection.hidden)
+    return HealthCheck(
+        id="hidden_text",
+        status="warn",
+        title="Hidden text found",
+        detail=f"The file contains {', '.join(kinds)}. It was ignored.",
+        fix="Delete this text, or make it visible if it belongs in your CV.",
+        samples=_samples(item.text for item in inspection.hidden),
+    )
+
+
+def _samples(texts: Iterable[str]) -> list[str]:
+    unique = dict.fromkeys(text[: CONFIG.sample_characters] for text in texts)
+    return list(unique)[: CONFIG.max_samples]
+
+
+def _check_file(data: bytes, filename: str) -> FileType:
+    extension = Path(filename).suffix.lower()
+    if extension not in (".pdf", ".docx"):
+        raise UnsupportedFile("Only PDF and DOCX files are supported.")
+    if len(data) > MAX_FILE_BYTES:
+        raise FileTooLarge("The file is larger than 5 MB.")
+    if extension == ".pdf":
+        if b"%PDF-" not in data[:PDF_HEADER_WINDOW]:
+            raise CorruptFile("This file is named .pdf but is not a valid PDF.")
+        return "pdf"
+    if not data.startswith(b"PK\x03\x04"):
+        raise CorruptFile("This file is named .docx but is not a valid Word file.")
+    return "docx"
+
+
+def _join(pieces: Iterable[_Piece]) -> list[HiddenText]:
+    """Join neighbours with the same reason, so a sentence split over lines is read as one."""
+    joined = []
+    for reason, group in groupby(pieces, key=lambda piece: piece.reason):
+        lines = groupby(group, key=lambda piece: piece.line)
+        text = " ".join("".join(piece.text for piece in line) for _, line in lines)
+        joined.append(HiddenText(" ".join(_clean(text).split()), reason))
+    return joined
+
+
+def _has_words(text: str) -> bool:
+    """Tell text from the stray spaces and bullets that honest files are full of."""
+    return re.search(r"\w", text) is not None
+
+
+def _clean(text: str) -> str:
+    """Collapse spaces inside lines and blank lines between them, and keep the line breaks."""
+    lines = (" ".join(line.split()) for line in CONTROL_CHARACTERS.sub("", text).splitlines())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+# --- PDF ---
+
+
+def _read_pdf(data: bytes) -> Inspection:
+    texts: list[str] = []
+    hidden: list[HiddenText] = []
+    try:
+        with _pdf_lock, pymupdf.open(stream=data, filetype="pdf") as document:
+            if document.needs_pass:
+                raise CorruptFile("This PDF is password-protected. Remove the password first.")
+            for page in document:
+                text, pieces = _read_page(page)
+                texts.append(text)
+                hidden += _join(pieces)
+            # MuPDF repairs broken files silently. One left without text is damaged, not a scan.
+            if document.is_repaired and not hidden and not "".join(texts).strip():
+                raise CorruptFile("This PDF is damaged and its text cannot be read.")
+    except PDF_ERRORS as error:
+        raise CorruptFile("This PDF is damaged and cannot be opened.") from error
+    return Inspection(_clean("\n".join(texts)), hidden, len(texts), "pdf")
+
+
+def _read_page(page: pymupdf.Page) -> tuple[str, list[_Piece]]:
+    """Return the visible text, laid out as MuPDF's own plain text, and the hidden pieces."""
+    backdrop = _Backdrop(page)
+    lines: list[str] = []
+    pieces: list[_Piece] = []
+    for number, line in enumerate(_pdf_lines(page)):
+        kept = ""
+        removed = False
+        for span in line["spans"]:
+            reason = _pdf_hidden_reason(span, backdrop) if _has_words(span["text"]) else None
+            if reason:
+                pieces.append(_Piece(span["text"], reason, number))
+                removed = True
+            else:
+                kept += span["text"]
+        if kept.strip() or not removed:
+            lines.append(kept)
+    return "".join(f"{line}\n" for line in lines), [*pieces, *_off_page(page)]
+
+
+def _pdf_lines(page: pymupdf.Page, whole_canvas: bool = False) -> list[dict[str, Any]]:
+    flags = PDF_TEXT_FLAGS & ~pymupdf.TEXT_CLIP if whole_canvas else PDF_TEXT_FLAGS
+    clip = pymupdf.INFINITE_RECT() if whole_canvas else None
+    blocks = page.get_text("dict", flags=flags, clip=clip)["blocks"]
+    return [line for block in blocks for line in block.get("lines", [])]
+
+
+def _off_page(page: pymupdf.Page) -> Iterator[_Piece]:
+    """MuPDF leaves this text out of the normal reading, so it is only looked up to report it."""
+    area = _page_area(page)
+    for number, line in enumerate(_pdf_lines(page, whole_canvas=True)):
+        for span in line["spans"]:
+            if _has_words(span["text"]) and (pymupdf.Rect(span["bbox"]) & area).is_empty:
+                yield _Piece(span["text"], "off_page", number)
+
+
+def _page_area(page: pymupdf.Page) -> pymupdf.Rect:
+    """The visible page before rotation, which is how text positions are given."""
+    return pymupdf.Rect(0, 0, page.cropbox.width, page.cropbox.height)
+
+
+def _pdf_hidden_reason(span: dict[str, Any], backdrop: "_Backdrop") -> HiddenReason | None:
+    box = pymupdf.Rect(span["bbox"])
+    if not span["char_flags"] & PDF_DRAWN:
+        # MuPDF draws some Type 3 letters as pictures and then calls their text undrawn.
+        is_drawn = span["font"].startswith("Type3") and not backdrop.is_blank(box)
+        return None if is_drawn or backdrop.is_scan() else "invisible"
+    is_white = min(pymupdf.sRGB_to_rgb(span["color"])) >= CONFIG.near_white
+    if is_white and not backdrop.is_dark_behind(box):
+        return "white"
+    return "tiny" if span["size"] < CONFIG.min_font_size else None
+
+
+class _Backdrop:
+    """What lies behind the text of one page. Worked out only if some text needs it."""
+
+    def __init__(self, page: pymupdf.Page) -> None:
+        self._page = page
+        self._is_scan: bool | None = None
+        self._pixels: np.ndarray | None = None
+        self._scale = min(1.0, CONFIG.render_max_side / max(page.rect.width, page.rect.height, 1))
+
+    def is_scan(self) -> bool:
+        if self._is_scan is None:
+            area = _page_area(self._page)
+            images = [pymupdf.Rect(i["bbox"]) & area for i in self._page.get_image_info()]
+            covered = sum(abs(image) for image in images if not image.is_empty)
+            self._is_scan = covered >= CONFIG.scan_image_share * abs(area)
+        return self._is_scan
+
+    def is_dark_behind(self, box: pymupdf.Rect) -> bool:
+        around = self._drawn(box)
+        dark = around <= CONFIG.dark_background
+        return around.size > 0 and float(dark.mean()) >= CONFIG.dark_share
+
+    def is_blank(self, box: pymupdf.Rect) -> bool:
+        around = self._drawn(box)
+        return around.size == 0 or around.min() == around.max()
+
+    def _drawn(self, box: pymupdf.Rect) -> np.ndarray:
+        """Return the page as drawn there: with shapes, pictures and whatever lies over them."""
+        if self._pixels is None:
+            matrix = pymupdf.Matrix(self._scale, self._scale)
+            picture = self._page.get_pixmap(matrix=matrix, colorspace=pymupdf.csGRAY, alpha=False)
+            pixels = np.frombuffer(picture.samples, np.uint8)
+            self._pixels = pixels.reshape(picture.height, picture.stride)
+        height, width = self._pixels.shape
+        place = box * self._page.rotation_matrix * self._scale
+        left, top = max(int(place.x0), 0), max(int(place.y0), 0)
+        right, bottom = min(int(place.x1) + 1, width), min(int(place.y1) + 1, height)
+        return self._pixels[top:bottom, left:right]
+
+
+# --- DOCX ---
+
+
+def _read_docx(data: bytes) -> Inspection:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            unpacked = sum(item.file_size for item in archive.infolist())
+        if unpacked > MAX_UNPACKED_BYTES:
+            raise FileTooLarge("This Word file is too large once unpacked.")
+        document = docx.Document(io.BytesIO(data))
+        shown, unused = _headers_and_footers(document)
+        pieces = _take_hidden_runs(document, [document.element, *(p.part.element for p in shown)])
+        _unwrap_containers(document.element.body)
+        lines = [*_blocks(document), "", *_distinct_lines(shown)]
+        hidden = _join(pieces)
+        hidden += [HiddenText(line, "unused_header") for line in _distinct_lines(unused) if line]
+    except DOCX_ERRORS as error:
+        raise CorruptFile("This Word file is damaged and cannot be opened.") from error
+    return Inspection(_clean("\n".join(lines)), hidden, None, "docx")
+
+
+def _headers_and_footers(
+    document: Document,
+) -> tuple[list[_Header | _Footer], list[_Header | _Footer]]:
+    """Return those Word shows, then those it keeps in the file although they are switched off."""
+    shown: list[_Header | _Footer] = []
+    unused: list[_Header | _Footer] = []
+    even_pages = document.settings.odd_and_even_pages_header_footer
+    for section in document.sections:
+        first_page = section.different_first_page_header_footer
+        shown += [section.header, section.footer]
+        (shown if first_page else unused).extend(
+            [section.first_page_header, section.first_page_footer]
+        )
+        (shown if even_pages else unused).extend(
+            [section.even_page_header, section.even_page_footer]
+        )
+    # A linked part has no text of its own: it shows the previous section's.
+    return (
+        [part for part in shown if not part.is_linked_to_previous],
+        [part for part in unused if not part.is_linked_to_previous],
+    )
+
+
+def _distinct_lines(parts: Iterable[_Header | _Footer]) -> list[str]:
+    """Return each header and footer line once, however many sections repeat it."""
+    lines: dict[str, None] = {}  # a dict keeps the order
+    for part in parts:
+        _unwrap_containers(part.part.element)
+        lines |= dict.fromkeys(_clean("\n".join(_blocks(part))).splitlines())
+    return list(lines)
+
+
+def _take_hidden_runs(document: Document, roots: list[BaseOxmlElement]) -> list[_Piece]:
+    """Remove the hidden text from this copy in memory, and return it."""
+    styles = _Styles(document.styles.element)
+    # Where a floating shape ends up is known only to Word, so white text gets the benefit of
+    # the doubt if any dark one exists: a coloured sidebar is far more common than a trick.
+    may_be_on_dark = any(map(_has_dark_backdrop, roots))
+    pieces = []
+    paragraphs = [paragraph for root in roots for paragraph in root.iter(qn("w:p"))]
+    for number, paragraph in enumerate(paragraphs):
+        for run in list(paragraph.iter(qn("w:r"))):
+            # A text box sits inside a run, and its paragraphs get their own turn.
+            if next(run.iterancestors(qn("w:p"))) is not paragraph or not _has_words(run.text):
+                continue
+            reason = _docx_hidden_reason(run, styles, may_be_on_dark)
+            if reason is None:
+                continue
+            # Word stores a second copy of a text box, the fallback, for old versions.
+            if next(run.iterancestors(FALLBACK_TAG), None) is None:
+                pieces.append(_Piece(run.text, reason, number))
+            for text in run.findall(qn("w:t")):
+                run.remove(text)
+    return pieces
+
+
+def _docx_hidden_reason(
+    run: BaseOxmlElement, styles: "_Styles", may_be_on_dark: bool
+) -> HiddenReason | None:
+    found = styles.properties(run)
+    if any(_is_on(found.get(qn(name))) for name in ("w:vanish", "w:specVanish")):
+        return "marked_hidden"
+    colour = found.get(qn("w:color"))
+    is_white = colour is not None and _is_near_white(colour.get(qn("w:val")))
+    if is_white and not may_be_on_dark and not styles.is_shaded_dark(run):
+        return "white"
+    size = found.get(qn("w:sz"))
+    half_points = size.get(qn("w:val"), "") if size is not None else ""
+    is_tiny = half_points.isdecimal() and int(half_points) / 2 < CONFIG.min_font_size
+    return "tiny" if is_tiny else None
+
+
+class _Styles:
+    """Finds the formatting a run takes over from its styles, which python-docx leaves out."""
+
+    def __init__(self, root: BaseOxmlElement) -> None:
+        self._styles = {style.get(qn("w:styleId")): style for style in root.iter(qn("w:style"))}
+        defaults = root.find(f"{qn('w:docDefaults')}/{qn('w:rPrDefault')}")
+        self._defaults = _own_properties(defaults)
+        self._default_paragraph = next(
+            (
+                name
+                for name, style in self._styles.items()
+                if style.get(qn("w:type")) == "paragraph" and style.get(qn("w:default")) == "1"
+            ),
+            None,
+        )
+
+    def properties(self, run: BaseOxmlElement) -> dict[str, BaseOxmlElement]:
+        paragraph = next(run.iterancestors(qn("w:p")))
+        paragraph_style = _style_id(paragraph, "w:pPr", "w:pStyle") or self._default_paragraph
+        return (
+            self._defaults
+            | self._inherited(paragraph_style)
+            | self._inherited(_style_id(run, "w:rPr", "w:rStyle"))
+            | _own_properties(run)
+        )
+
+    def is_shaded_dark(self, run: BaseOxmlElement) -> bool:
+        """Look for the colour closest behind the text: its own, the paragraph's, the cell's."""
+        highlight = run.find(f"{qn('w:rPr')}/{qn('w:highlight')}")
+        if highlight is not None and highlight.get(qn("w:val")) not in ("white", "none"):
+            return True
+        holders = [(run, "w:rPr")]
+        holders += [(p, "w:pPr") for p in run.iterancestors(qn("w:p"))]
+        holders += [(cell, "w:tcPr") for cell in run.iterancestors(qn("w:tc"))]
+        for holder, properties in holders:
+            fill = _fill(holder.find(f"{qn(properties)}/{qn('w:shd')}"))
+            if fill:
+                return _is_dark(fill)
+        styles = [_style_id(t, "w:tblPr", "w:tblStyle") for t in run.iterancestors(qn("w:tbl"))]
+        styles.append(_style_id(next(run.iterancestors(qn("w:p"))), "w:pPr", "w:pStyle"))
+        chains = (style for name in styles for style in self._chain(name))
+        return any(_is_dark(_fill(s)) for style in chains for s in style.iter(SHADING_TAG))
+
+    def _inherited(self, name: str | None) -> dict[str, BaseOxmlElement]:
+        found: dict[str, BaseOxmlElement] = {}
+        for style in self._chain(name):
+            found = _own_properties(style) | found
+        return found
+
+    def _chain(self, name: str | None) -> Iterator[BaseOxmlElement]:
+        """Yield a style, then the one it is based on, and so on."""
+        seen = set()  # a damaged file can make two styles depend on each other
+        while name in self._styles and name not in seen:
+            seen.add(name)
+            yield self._styles[name]
+            based_on = self._styles[name].find(qn("w:basedOn"))
+            name = based_on.get(qn("w:val")) if based_on is not None else None
+
+
+def _own_properties(holder: BaseOxmlElement | None) -> dict[str, BaseOxmlElement]:
+    properties = holder.find(qn("w:rPr")) if holder is not None else None
+    if properties is None:
+        return {}
+    return {child.tag: child for child in properties if child.tag in RUN_PROPERTIES}
+
+
+def _style_id(holder: BaseOxmlElement, properties: str, style: str) -> str | None:
+    found = holder.find(f"{qn(properties)}/{qn(style)}")
+    return found.get(qn("w:val")) if found is not None else None
+
+
+def _is_on(switch: BaseOxmlElement | None) -> bool:
+    return switch is not None and switch.get(qn("w:val"), "1") not in ("0", "false", "off")
+
+
+def _fill(shading: BaseOxmlElement | None) -> str | None:
+    """Return the background colour as six hex digits, or None if there is none."""
+    if shading is None:
+        return None
+    is_solid = shading.get(qn("w:val")) == "solid"  # the pattern then covers the fill
+    colour = shading.get(qn("w:color" if is_solid else "w:fill"))
+    return colour if _channels(colour) else None
+
+
+def _channels(colour: str | None) -> list[int] | None:
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", colour or ""):
+        return None
+    return list(bytes.fromhex(colour))
+
+
+def _is_near_white(colour: str | None) -> bool:
+    channels = _channels(colour)
+    return channels is not None and min(channels) >= CONFIG.near_white
+
+
+def _is_dark(colour: str | None) -> bool:
+    channels = _channels(colour)
+    if channels is None:
+        return False
+    red, green, blue = channels
+    return 0.299 * red + 0.587 * green + 0.114 * blue <= CONFIG.dark_background
+
+
+def _has_dark_backdrop(root: BaseOxmlElement) -> bool:
+    """Look for a dark page, a dark floating shape, or a picture placed behind the text."""
+    page = root.find(qn("w:background"))
+    if page is not None and _is_dark(page.get(qn("w:color"))):
+        return True
+    pictures = (a for a in root.iter(ANCHOR_TAG) if a.get("behindDoc") in ("1", "true"))
+    if any(next(anchor.iter(f"{DRAWING}blip"), None) is not None for anchor in pictures):
+        return True
+    old_shapes = (e.get("fillcolor", "") for e in root.iter("*") if e.get("filled") != "f")
+    return any(map(_is_dark_shape, root.iter(f"{SHAPE}wsp"))) or any(
+        _is_dark(fill.split()[0].lstrip("#")) for fill in old_shapes if fill.strip()
+    )
+
+
+def _is_dark_shape(shape: BaseOxmlElement) -> bool:
+    properties = shape.find(f"{SHAPE}spPr")
+    for fill in properties if properties is not None else []:
+        if fill.tag == f"{DRAWING}noFill":
+            return False
+        if fill.tag in (f"{DRAWING}gradFill", f"{DRAWING}blipFill", f"{DRAWING}pattFill"):
+            return True
+        if fill.tag == f"{DRAWING}solidFill":
+            colour = next(iter(fill), None)
+            if colour is None:
+                return False
+            if colour.tag == f"{DRAWING}srgbClr":
+                return _is_dark(colour.get("val"))
+            # Theme colours: only the plain page colour is surely light.
+            return colour.get("val") not in ("bg1", "lt1") or len(colour) > 0
+    # Without a fill of its own, a shape takes the one its theme style names. 0 means none.
+    style = next(shape.iter(f"{DRAWING}fillRef"), None)
+    return style is not None and style.get("idx") != "0"
+
+
+def _unwrap_containers(root: BaseOxmlElement) -> None:
+    """Move text out of content controls and text boxes, which python-docx skips.
+
+    Word's own resume templates use both. Only this copy in memory changes.
+    """
+    for control in list(root.iter(qn("w:sdt"))):
+        content = control.find(qn("w:sdtContent"))
+        for child in list(content) if content is not None else []:
+            control.addprevious(child)
+        control.getparent().remove(control)
+    for box in list(root.iter(qn("w:txbxContent"))):
+        host = next(box.iterancestors(qn("w:p")), None)
+        # Word stores a second copy of the same box, the fallback, for old versions.
+        is_copy = next(box.iterancestors(FALLBACK_TAG), None) is not None
+        if host is not None and not is_copy:
+            for child in reversed(list(box)):
+                host.addnext(child)
+
+
+def _blocks(container: Document | _Cell | _Header | _Footer) -> Iterator[str]:
+    """Yield the text of paragraphs and table rows in reading order."""
+    for block in container.iter_inner_content():
+        if isinstance(block, Table):
+            yield from _table_rows(block)
+        else:
+            yield block.text
+
+
+def _table_rows(table: Table) -> Iterator[str]:
+    seen = set()
+    for row in table.rows:
+        cells = []
+        for cell in row.cells:
+            # A merged cell is returned once for every grid position it covers.
+            if cell._tc not in seen:
+                seen.add(cell._tc)
+                cells.append("\n".join(_blocks(cell)).strip())
+        cells = [text for text in cells if text]
+        # Many resumes use a table for page layout. Cells with several lines keep them.
+        yield ("\n" if any("\n" in text for text in cells) else " | ").join(cells)
