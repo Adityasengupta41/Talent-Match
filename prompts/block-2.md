@@ -1,6 +1,8 @@
 # Block 2: the matching engine
 
-Follow `CLAUDE.md`. Do only the step I name, then stop at its checkpoint. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
+> **Status:** Steps 2.1–2.3 are done and committed. Start at **Step 2.4**, then do the block end.
+
+Follow `CLAUDE.md`, including "How a block runs": do the whole block, step by step, and stop only where that section says. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
 
 Result of the block: any resume and any job description, in any field, give a score, a label, a skill gap with evidence, a recruiter verdict and a candidate tip. `uv run talentmatch rank` shows it working on the sample data, and the pipeline writes results to Supabase.
 
@@ -139,7 +141,7 @@ Add `MatchResult` (score, label, component scores, must-have multiplier, matched
 
 ## Step 2.4: Verdicts, tips, pipeline and `rank`
 
-Needs the sample data in `seed/` (see "Work only you can do" in `prompts/00-start-here.md`). If `seed/jds/` or `seed/resumes/` is empty, stop and ask me for it.
+Needs the sample data in `seed/` (see "Work only you can do" in `prompts/00-start-here.md`). If `seed/jds/` or `seed/resumes/` is empty, or `seed/expected.md` still has blank entries, stop and ask me. **Never fill in or edit `seed/expected.md` yourself:** it is my independent answer key.
 
 **Text from the LLM, `core/llm.py`.** Both calls are batched and receive numbers, never produce them.
 
@@ -172,6 +174,12 @@ Needs the sample data in `seed/` (see "Work only you can do" in `prompts/00-star
 
 **Checkpoint:** run `talentmatch rank` for each JD in `seed/jds/`. Show the tables, then compare each top 3 with `seed/expected.md`: how many of my picks are in your top 3, and for each miss, which component pulled it down. Do not tune anything yet; just report. Commit message `feat: verdicts, tips, pipeline and rank command`.
 
-Then ask before running `git tag block-2` and `git push --tags`.
+---
 
-After this block, I run `@agent-code-improver REVIEW match` (see `prompts/00-start-here.md`).
+## Block end
+
+1. **Manual tests.** Give me this list in one message and wait for my results. Fix anything that fails (commit protocol, message `fix: block 2 manual test fixes`).
+   - Nothing in the browser this block. Instead show me the `rank` tables again if any fix changed scores.
+2. **Code review.** Run the code-improver agent with scope `match`, as described in `CLAUDE.md`.
+3. **Tag and push.** Ask before `git tag block-2`, then ask before `git push` and `git push --tags`. If no GitHub remote exists yet, tell me how to create an empty private repository named `talentmatch` and ask before `git remote add origin <url>`.
+

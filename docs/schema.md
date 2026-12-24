@@ -83,9 +83,12 @@ Already created and tested. **Do not change it from code.** If something here bl
 | verdict | text | recruiter text, 2–4 lines (top 5 per job only) |
 | tip | text | candidate one-liner |
 | status | text | `new`, `shortlisted`, `rejected` (default `new`) |
+| revealed_at | timestamptz, nullable | blind mode: when the recruiter revealed this candidate's identity |
 | updated_at | timestamptz | set by trigger |
 
-- Written **only by the backend**, except recruiters may UPDATE `status`.
+- Written **only by the backend**, except recruiters may UPDATE `status` and `revealed_at`.
+- Trigger `matches_guard_reveal`: `revealed_at` can be set only while `status` is `shortlisted`, and once set it can never change or go back to null (an audit trail). Backend upserts must never send `status` or `revealed_at`.
+- Blind mode is a screening aid, not a security boundary: a recruiter can still read an applicant's `resumes.parsed` through the API. It hides identity on the pages, in verdicts and in exports, and records when identity was revealed.
 - SELECT: a candidate sees matches for their own CV. A recruiter sees matches for their own jobs **only** where the candidate applied to that job or the resume is their own bulk upload for that job. (Candidates are scored against every open job, but a recruiter never sees a non-applicant.)
 
 ## Storage
@@ -101,4 +104,4 @@ In schema `private` (not reachable through the API): `has_role`, `owns_job`, `jo
 
 ## What was tested (rolled back afterwards)
 
-Profiles auto-created with the right roles; a candidate cannot create a job, change their role, write parsed data or edit a score; a recruiter sees only the applicant's resume and match, can shortlist, and cannot edit a score; a non-applicant stays invisible to the recruiter.
+Reveal rules (added for blind mode): reveal is refused while a match is `new`, works once shortlisted, can never be undone; a recruiter still cannot edit a score; a candidate cannot change a status. Earlier: profiles auto-created with the right roles; a candidate cannot create a job, change their role, write parsed data or edit a score; a recruiter sees only the applicant's resume and match, can shortlist, and cannot edit a score; a non-applicant stays invisible to the recruiter.

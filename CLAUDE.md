@@ -19,7 +19,24 @@ Later blocks add resume-gaming protection (hidden text, prompt injection, keywor
 6. **Never commit, tag or push without my yes.** Follow the commit protocol below every time.
 7. **Never open, print or edit `.env`.** Read settings through `config.py`. If a key is missing, tell me its name and I will add it.
 8. **Only use the virtual environment.** Run Python through `uv run ...`. Add packages with `uv add ...`. Never use bare `pip install` or the Anaconda Python.
-9. **Do only the step I named,** then stop at its checkpoint. Do not start the next step unless I ask.
+9. **Work a whole block at a time,** step by step, as described in "How a block runs" below. Never skip a checkpoint, and never start the next block unless I ask.
+
+## How a block runs
+
+I start a block with "Read prompts/block-N.md and do the whole block." Then:
+
+1. **Work through the steps in order without waiting for me between them.** File edits and routine commands (`uv run …`, `uv add …`, ruff, pytest, `git status`, `git diff`, `git log`) never need my permission.
+2. **Every step ends at its checkpoint:** finish the self-review, run ruff and the tests, then give a short checkpoint report (what was built, the self-review line, anything the checkpoint asks to show). Then follow the commit protocol. After my yes, commit and go straight on to the next step.
+3. **Stop and wait for me only for:**
+   - a commit, tag or push question
+   - a manual test that needs my browser or my eyes. Collect these into one list for the end of the block, unless a step says "now".
+   - a decision the prompt marks as **my decision**
+   - a blocker: a missing key, a needed database change, a real service failing twice, or anything that would break a rule above
+4. **At the end of the block:**
+   1. Give me the block's manual test list and wait for my results. Fix any failures (commit protocol).
+   2. Run the code-improver agent yourself with the scope the block names (see "The code-improver agent" below).
+   3. Ask before tagging (`git tag block-N`), then ask before pushing.
+5. If your context is getting full, say so at a checkpoint and I will run `/compact`.
 
 ## Self-review: every time you write code
 
@@ -104,8 +121,8 @@ No torch, transformers or sentence-transformers: the live server has 512 MB of R
 
 Groq free plan: 10 requests/minute, 100 requests/day, 8,000 tokens/minute, 200,000 tokens/day. The LLM budget is:
 
-- One call to parse a resume, cached by file hash (same file never parsed twice).
-- One call to parse a JD.
+- One call to parse a resume (about 3,900 tokens), cached by file hash (same file never parsed twice). The token limit binds first: about 1 parse a minute, roughly 50 a day.
+- One call to parse a JD (about 2,500–3,200 tokens, including aliases).
 - One **batched** call for a job's top-5 recruiter verdicts.
 - One **batched** call for a candidate's top-10 tips.
 
@@ -120,6 +137,7 @@ Full detail in `docs/schema.md`. The ones that break things if forgotten:
 - Storage path is always `<uploader user id>/<uuid>.<ext>` in bucket `resumes`. Users reach only their own folder. Recruiters open applicant files through short-lived signed URLs made by `db/admin.py`.
 - Users may insert only `candidate_id, uploaded_by, job_id, file_path, file_hash` into `resumes`, and may update only `status` in `matches`. There is no user UPDATE on `resumes`: replacing a CV means deleting the old row and file, then inserting the new one (its matches cascade).
 - The secret key in `.env` is the new `sb_secret_...` format. If the installed `supabase-py` does not accept it, tell me rather than working around it.
+- `matches.revealed_at` (blind mode) is writable by the recruiter like `status`. Backend upserts never send `status` or `revealed_at`, so re-scoring keeps both.
 
 ## Code style
 
@@ -127,6 +145,11 @@ Type hints on every function. Small functions, one job each. Network clients (Gr
 
 ## The code-improver agent
 
-Only I start it. Never run it on your own, and never use it in place of the self-review. If you think a run is worthwhile, say so in one sentence and carry on.
+You run it at the **end of every block**, with the scope the block prompt names, after my manual tests pass and their fixes are committed. Do not run it at other times unless I ask. Never use it in place of the self-review.
 
-When I do run it: show me its full report, unshortened. Ask which IDs to apply and end your turn. Only after I answer, call it again with `APPLY: <those IDs>` and paste those suggestions in full, since it does not remember its first run.
+1. Call it in REVIEW mode. Show me its full report, unshortened.
+2. Ask which IDs to apply and end your turn. **This is the only time you ask permission to edit code.**
+3. After I answer, call it again with `APPLY: <those IDs>` and paste those suggestions in full, since it does not remember its first run.
+4. Run ruff and the tests, re-check the flows it names under "Manually re-check", then follow the commit protocol with message `refactor: code review fixes (block N)`.
+
+If it finds nothing worth changing, say so and move on to the tag.

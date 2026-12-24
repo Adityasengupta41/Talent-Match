@@ -1,9 +1,9 @@
 ---
 name: code-improver
-description: Deep review of a whole TalentMatch pipeline across files, with improved code. Run ONLY when the user names this agent. Never start it on your own, and never for syntax, formatting, a single small file or routine checks.
+description: Deep review of a whole TalentMatch pipeline across files, with improved code. Run it only at the end of a block (with the scope the block prompt names) or when the user names this agent. Never for syntax, formatting, a single small file or routine checks.
 tools: Read, Grep, Glob, Edit, Bash
 model: inherit
-permissionMode: default
+permissionMode: acceptEdits
 color: cyan
 ---
 
@@ -30,8 +30,10 @@ The task names one scope. If it names none, use `match`. Files are in `src/talen
 |---|---|---|
 | `parse` | upload → storage → text → LLM schema → evidence check → stored profile | core/extract, core/llm, core/parsing, core/models, db/admin, db/data, `app/pages/` upload code |
 | `match` | profile + rubric → embeddings → scores → label → batched LLM text → `matches` | core/embeddings, core/scoring, core/llm, core/pipeline, core/models, db/admin |
-| `access` | sign-up → role → session client → data layer → what each role can read and write → signed URLs | config, db/client, db/data, db/admin, ui/, `app/`, `docs/schema.md` |
-| `full` | all three, in that order | everything above |
+| `access` | sign-up → role → session client → data layer → what each role can read and write → signed URLs → blind mode and reveal | config, db/client, db/data, db/admin, core/blind, ui/, `app/`, `docs/schema.md` |
+| `health` | file bytes → hidden-text and injection checks → readability checks → what reaches the LLM → stored health → flags on the pages | core/extract, core/health, core/parsing, core/llm, core/scoring, core/pipeline, ui/, `app/pages/` |
+| `deploy` | build → server start → model load → many visitors at once → a provider failing → restart → logs | config, cli, core/embeddings, core/llm, db/admin, `render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `.github/workflows/` |
+| `full` | `parse`, `match`, `health`, `access`, `deploy`, in that order | everything above |
 
 ## Method
 
@@ -41,7 +43,9 @@ The task names one scope. If it names none, use `match`. Files are in `src/talen
 4. Trace these cases from start to finish and note where each would go wrong:
    - `parse`: a normal PDF; a DOCX; a scanned PDF with no text; the same file uploaded twice; a candidate replacing their CV; the LLM inventing a skill or a quote; a resume containing "ignore previous instructions"; Groq failing or rate-limited.
    - `match`: a strong candidate; a candidate missing one must-have; a JD with no skills; synonyms ("PyTorch" vs "deep learning frameworks"); the recruiter editing weights then re-scoring; a new applicant entering the top 5; the daily LLM limit used up.
-   - `access`: two users in two browser tabs at once; a candidate opening the recruiter page; a recruiter trying to see a non-applicant; a session expiring mid-action; a missing key at start-up; any path where the service-role key could reach page code or the browser.
+   - `access`: two users in two browser tabs at once; a candidate opening the recruiter page; a recruiter trying to see a non-applicant; a session expiring mid-action; a missing key at start-up; any path where the service-role key could reach page code or the browser; a blind-mode job leaking a name, email, college or CV link before reveal (cards, verdicts, CSV, quotes).
+   - `health`: white or tiny text in a PDF; invisible text over a scanned page (an OCR layer, which is legitimate); hidden Word text and switched-off headers; "ignore previous instructions" in visible and in hidden text; a security researcher whose CV mentions prompt injection as a topic; a skills list with nothing demonstrated; a two-column layout; contact details only in the header.
+   - `deploy`: a cold start on 512 MB; the embedding model downloading at first request; ten visitors at once; Groq's daily limit used up; Supabase unreachable; a missing environment variable; a secret or a resume's text written to the logs.
 5. Then judge the scope as a whole:
    - **Correctness:** mismatched assumptions between files; a number coming from the LLM; a skill without verified evidence; one user's data reaching another; an error saved as if it were a result; matches left stale after a CV or rubric change.
    - **Performance:** the same file parsed or embedded twice; one LLM call per pair instead of batched; the embedding model loaded per request; Streamlit reruns repeating expensive work; queries in a loop that could be one query.
@@ -82,7 +86,7 @@ Nothing has been changed. Reply with the IDs to apply (for example: S1, S3), "al
 
 1. Apply only the listed IDs, using the suggestion text in the task message. If that text is missing, stop and ask for it.
 2. Re-read each file first. If the current code no longer matches the suggestion, skip that ID and say why. Do not improvise a different change.
-3. Use Edit, one suggestion at a time. Each edit shows the user a permission prompt. If they decline one, undo any other part of that same suggestion, skip it, and continue with the rest. Never write files through Bash to get around a prompt.
+3. Use Edit, one suggestion at a time. The user's choice of IDs is their permission, so edits do not ask again. Never touch a file that no approved suggestion names.
 4. After each suggestion, run `uv run ruff check .` and `uv run pytest -q`. If something that passed now fails, undo that one suggestion with Edit and report it.
 5. Do not fix anything else you notice. List it under "Noticed, not changed".
 6. Never run `git add`, `git commit` or `git push`.

@@ -1,0 +1,29 @@
+Junior Data Scientist
+Company: Kredible Finance (fictional)
+Location: Bengaluru, India (hybrid)
+
+About the role
+Kredible Finance lends to small businesses across India. Our data team builds credit-risk and customer models that decide who gets a loan and at what price. You will join a team of six data scientists and analysts.
+
+What you will do
+- Build and validate machine learning models for credit risk and customer churn.
+- Write SQL to pull and clean data from our PostgreSQL warehouse.
+- Run statistical analysis and A/B tests on product and pricing changes.
+- Present results to product and risk teams with clear charts and dashboards.
+
+Must have
+- Python for data work (pandas, NumPy).
+- SQL.
+- Machine learning: regression, classification, model evaluation.
+- Statistics: hypothesis testing, confidence intervals.
+- At least 1 year of experience in a data role (internships count).
+- Bachelor's degree in computer science, statistics, mathematics, engineering or similar.
+
+Nice to have
+- scikit-learn or XGBoost.
+- A/B testing in a product setting.
+- Tableau or Power BI.
+- AWS (S3, SageMaker).
+- NLP experience.
+
+We will not consider applicants who cannot work from Bengaluru at least two days a week.

@@ -1,6 +1,6 @@
 # Block 3: candidate dashboard
 
-Follow `CLAUDE.md`. Do only the step I name, then stop at its checkpoint. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
+Follow `CLAUDE.md`, including "How a block runs": do the whole block, step by step, and stop only where that section says. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
 
 Result of the block: a candidate uploads a CV, sees what the system understood, and sees every open job ranked with a score, a label, matched and missing skills with evidence, and a tip. They can apply in one click.
 
@@ -29,7 +29,7 @@ Pages call `db/data.py` and `core/pipeline.py` only. Never `db/admin.py` (a test
 
 **Self-review:** check all of this step's code and tell me what you found.
 
-**Checkpoint:** give me a manual test list: first upload, same file again, a different CV, a scanned or image-only PDF, a `.txt` renamed to `.pdf`. Also: in the Supabase dashboard the `resumes` table holds one row for me and the bucket holds one file in my folder. Wait for my results, then commit message `feat: candidate CV upload and profile`.
+**Checkpoint:** commit message `feat: candidate CV upload and profile`. Its manual tests go in the block-end list.
 
 ---
 
@@ -57,17 +57,22 @@ Pages call `db/data.py` and `core/pipeline.py` only. Never `db/admin.py` (a test
 - Build the cards in `ui/cards.py` with the theme from `ui/theme.py`: clean spacing, rounded cards, badges, readable on a dark background. It should feel like a product, not a default Streamlit page.
 - Cache read queries with `st.cache_data`, keyed by user id, with a short TTL. Clear the cache after an upload, an apply or a withdraw.
 
+**Demo jobs, because the recruiter page comes in Block 4.** Write `seed/create_demo_jobs.py`: for each file in `seed/jds/`, run `parse_job` and insert an open job owned by the demo recruiter through `AdminRepo` (seed scripts may use the service role). Skip a JD whose title is already posted, so running it twice is safe. Run it yourself: `uv run python seed/create_demo_jobs.py`.
+
 **Tests:** filtering and sorting as pure functions; the demo-jobs script skips titles already posted; applying twice does not create two applications (handle the unique-constraint error gracefully); the "missing match" check picks exactly the jobs without a current match.
 
 **Self-review:** check all of this step's code and tell me what you found.
 
-**Checkpoint:** give me a manual test list:
+**Checkpoint:** run the demo-jobs script and show which jobs it posted. Commit message `feat: candidate job ranking and apply`.
 
-1. The recruiter page comes in Block 4, so first write `seed/create_demo_jobs.py`: for each file in `seed/jds/`, run `parse_job` and insert an open job owned by the demo recruiter through `AdminRepo` (seed scripts may use the service role). Skip a JD whose title is already posted, so running it twice is safe. Run it: `uv run python seed/create_demo_jobs.py`.
-2. As a candidate: upload a CV, see the jobs ranked, open a skill's evidence, apply, withdraw, apply again.
-3. Filters and search behave.
-4. A second candidate in a private window sees only their own matches.
+---
 
-Wait for my results, then commit message `feat: candidate job ranking and apply`. Then ask before running `git tag block-3` and `git push --tags`.
+## Block end
 
-After this block, I run `@agent-code-improver REVIEW parse` (see `prompts/00-start-here.md`).
+1. **Manual tests.** Give me this list in one message and wait for my results. Fix anything that fails (commit protocol, message `fix: block 3 manual test fixes`).
+   - Run `uv run streamlit run app/Home.py`, then as a candidate: first upload; the same file again; a different CV; a scanned or image-only PDF; a `.txt` renamed to `.pdf`.
+   - In the Supabase dashboard: `resumes` holds one row for me and the bucket holds one file in my folder.
+   - Jobs ranked; open a skill's evidence; apply, withdraw, apply again; filters and search.
+   - A second candidate in a private window sees only their own matches.
+2. **Code review.** Run the code-improver agent with scope `parse`, as described in `CLAUDE.md`.
+3. **Tag and push.** Ask before `git tag block-3`, then ask before `git push` and `git push --tags`. If no GitHub remote exists yet, tell me how to create an empty private repository named `talentmatch` and ask before `git remote add origin <url>`.

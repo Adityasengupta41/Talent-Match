@@ -1,6 +1,6 @@
 # Block 4: recruiter dashboard
 
-Follow `CLAUDE.md`. Do only the step I name, then stop at its checkpoint. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
+Follow `CLAUDE.md`, including "How a block runs": do the whole block, step by step, and stop only where that section says. After writing each file, review your own code as described under "Self-review" in `CLAUDE.md`, and fix what you find before moving on.
 
 Result of the block: a recruiter posts any job description, checks and edits the rubric the system drafted, bulk-uploads resumes, and sees the top 3–5 candidates with a score, a skill gap, evidence and a 2–4 line verdict. They can shortlist and export the ranking.
 
@@ -19,6 +19,7 @@ Same visual style as the candidate dashboard. Pages call `db/data.py` and `core/
 1. Title, company, location, and a large box for the JD text.
 2. **Draft rubric** runs `parse_job` (one LLM call) and fills an editable form:
    - must-have and nice-to-have skills, where the recruiter can add, remove, or move a skill between the two lists
+   - each skill's aliases (the other names that count as the same skill), editable as a short comma-separated list
    - minimum years of experience, required education level, deal-breakers
 3. Weight sliders for skills, experience and education. Normalise them to 1.0 automatically and show the result as percentages. A Reset button restores 50 / 30 / 20.
 4. A disabled "Blind mode (coming soon)" checkbox. It is wired up in a later block.
@@ -30,7 +31,7 @@ If `parse_job` fails, let the recruiter fill the rubric by hand instead of block
 
 **Self-review:** check all of this step's code and tell me what you found.
 
-**Checkpoint:** manual test list: create a job from each sample JD, edit a rubric, change weights, close and reopen a job; a candidate (Block 3) sees new open jobs ranked and closed ones disappear. Wait for my results, then commit message `feat: recruiter jobs and editable rubric`.
+**Checkpoint:** commit message `feat: recruiter jobs and editable rubric`. Its manual tests go in the block-end list.
 
 ---
 
@@ -42,7 +43,7 @@ If `parse_job` fails, let the recruiter fill the rubric by hand instead of block
 
 1. Upload up to 30 PDF or DOCX files at once.
 2. For each file: check type and size; skip it if its hash is already in this job ("duplicate"); upload; insert the row; run `process_resume`.
-3. Respect the Groq limits in `CLAUDE.md`. One resume parse uses about 3,500 tokens, so the **token** limit (8,000 per minute) binds first: about 2 parses a minute, and roughly 55 a day. Process files one by one and pace by both requests and tokens (track the tokens each reply reports; stay under about 7,000 per rolling minute and 10 requests per minute). Files already parsed (same hash) cost nothing. Before starting, show how many new parses it needs and a realistic time estimate (for example "18 new resumes, about 9 minutes"). If the daily limit runs out, stop cleanly, keep what finished, and say how many files are left.
+3. Respect the Groq limits in `CLAUDE.md`. One resume parse uses about 3,900 tokens, so the **token** limit (8,000 per minute) binds first: about 1 parse a minute under a 7,000-token rolling cap, and roughly 50 a day. Process files one by one and pace by both requests and tokens (track the tokens each reply reports; stay under about 7,000 per rolling minute and 10 requests per minute). Files already parsed (same hash) cost nothing. Before starting, show how many new parses it needs and a realistic time estimate (for example "18 new resumes, about 18 minutes"). If the daily limit runs out, stop cleanly, keep what finished, and say how many files are left.
 4. Show a results table: file name → added / duplicate / failed (with the reason, such as "scanned PDF, no text").
 5. Run `score_job` once at the end, not once per file.
 
@@ -81,16 +82,20 @@ If `parse_job` fails, let the recruiter fill the rubric by hand instead of block
 
 **Self-review:** check all of this step's code and tell me what you found.
 
-**Checkpoint:** give me the full-flow manual test and wait for my results:
+**Checkpoint:** commit message `feat: recruiter results, shortlist and export`.
 
-1. Recruiter posts a job → candidate uploads a CV and applies → recruiter sees them ranked with a verdict.
-2. A candidate who did **not** apply never appears for the recruiter.
-3. Shortlist someone, press Re-score, the shortlist is still there.
-4. View CV opens the file; the link stops working after 5 minutes.
-5. The CSV opens in Excel with the right columns.
-6. A second recruiter in a private window sees none of the first recruiter's jobs or candidates.
-7. For each sample JD, compare the top 3 with `seed/expected.md`.
+---
 
-After I confirm, commit message `feat: recruiter results, shortlist and export`. Then ask before running `git tag block-4` and `git push --tags`.
+## Block end
 
-After this block, I run `@agent-code-improver REVIEW access` (see `prompts/00-start-here.md`).
+1. **Manual tests.** Give me this list in one message and wait for my results. Fix anything that fails (commit protocol, message `fix: block 4 manual test fixes`).
+   - Create a job from each sample JD, edit a rubric and its aliases, change weights, close and reopen a job; a candidate sees new open jobs ranked and closed ones disappear.
+   - Full flow: recruiter posts a job → candidate uploads a CV and applies → recruiter sees them ranked with a verdict.
+   - A candidate who did **not** apply never appears for the recruiter.
+   - Shortlist someone, press Re-score, the shortlist is still there.
+   - View CV opens the file; the link stops working after 5 minutes.
+   - The CSV opens in Excel with the right columns.
+   - A second recruiter in a private window sees none of the first recruiter's jobs or candidates.
+   - For each sample JD, compare the top 3 with `seed/expected.md`.
+2. **Code review.** Run the code-improver agent with scope `access`, as described in `CLAUDE.md`.
+3. **Tag and push.** Ask before `git tag block-4`, then ask before `git push` and `git push --tags`. If no GitHub remote exists yet, tell me how to create an empty private repository named `talentmatch` and ask before `git remote add origin <url>`.
