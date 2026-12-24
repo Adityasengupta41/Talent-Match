@@ -1,0 +1,36 @@
+# secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# models / caches
+.cache/
+fastembed_cache/
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# local test files
+uploads/
+*.log
+
+# VS Code Copilot modernization extension (not part of this project)
+.github/modernize/
+
+# Claude Code personal settings
+.claude/settings.local.json
