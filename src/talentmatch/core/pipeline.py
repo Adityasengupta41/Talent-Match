@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
 from talentmatch.core.embeddings import Embedder, profile_text
 from talentmatch.core.extract import CorruptFile, extract_text
@@ -18,7 +19,7 @@ from talentmatch.core.llm import (
     write_tips,
     write_verdicts,
 )
-from talentmatch.core.models import MatchResult
+from talentmatch.core.models import CandidateProfile, JobRubric, MatchResult, Weights
 from talentmatch.core.parsing import parse_resume
 from talentmatch.core.scoring import inputs_hash, score
 from talentmatch.db.admin import (
@@ -35,6 +36,26 @@ TOP_VERDICTS = 5
 TOP_TIPS = 10
 # While Groq is down, a page must not wait for it on every visit.
 RETRY_TEMPLATES_AFTER = timedelta(minutes=15)
+
+
+class Scorable(Protocol):
+    """A job as a page or the repository holds it."""
+
+    id: str
+    rubric: JobRubric
+    weights: Weights
+
+
+def outdated_matches(
+    profile: CandidateProfile, jobs: Iterable[Scorable], stored: Mapping[str, str | None]
+) -> dict[str, str]:
+    """Find the jobs that have no match for this profile yet, or one from before a change.
+
+    `stored` maps job ids to the inputs hash of their match. The answer maps the ids of the
+    outdated ones to the hash that a new match will have.
+    """
+    current = {job.id: inputs_hash(profile, job.rubric, job.weights) for job in jobs}
+    return {job_id: new for job_id, new in current.items() if stored.get(job_id) != new}
 
 
 def _now() -> datetime:

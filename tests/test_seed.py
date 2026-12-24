@@ -1,7 +1,10 @@
 import runpy
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fakes import FakeSupabase
+from samples import make_rubric
 from supabase import AuthApiError
 
 from talentmatch.config import PROJECT_ROOT, Settings, SettingsError
@@ -62,3 +65,38 @@ def test_a_missing_password_is_named_and_nothing_is_created(given: str, missing:
     with pytest.raises(SettingsError, match=f"first: {missing}$"):
         create_demo_users(make_settings(**{given: "value"}), AdminRepo(fake))
     assert fake.auth.calls == []
+
+
+DEMO_JOBS = runpy.run_path(str(PROJECT_ROOT / "seed" / "create_demo_jobs.py"))
+
+
+def test_demo_jobs_are_posted_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "nurse.txt").write_text(
+        "Staff Nurse\nHospital: Riverside (fictional)\nLocation: Kolkata, India (hybrid)\n",
+        encoding="utf-8",
+    )
+    fake = FakeSupabase()
+    demo = SimpleNamespace(id="recruiter-id", email="demo-recruiter@talentmatch.dev")
+    fake.auth.admin.list_users = lambda page, per_page: [demo]
+    read: list[str] = []
+
+    def read_rubric(text: str):
+        read.append(text)
+        return make_rubric(["triage"])
+
+    for _ in range(2):
+        assert DEMO_JOBS["create_demo_jobs"](AdminRepo(fake), tmp_path, read_rubric) == 0
+    (job,) = fake.memory.tables["jobs"]
+    assert (job["recruiter_id"], job["title"]) == ("recruiter-id", "Staff Nurse")
+    assert (job["company"], job["location"]) == ("Riverside", "Kolkata, India")
+    assert len(read) == 1  # a skipped job costs no model call
+    output = capsys.readouterr().out
+    assert "Staff Nurse: posted" in output
+    assert "Staff Nurse: already posted, skipped" in output
+
+
+def test_demo_jobs_need_the_demo_recruiter(tmp_path: Path) -> None:
+    fake = FakeSupabase()
+    fake.auth.admin.list_users = lambda page, per_page: []
+    assert DEMO_JOBS["create_demo_jobs"](AdminRepo(fake), tmp_path, None) == 1
+    assert fake.memory.tables["jobs"] == []

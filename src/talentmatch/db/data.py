@@ -6,14 +6,14 @@ come on top of it, not instead of it.
 
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic import ValidationError
 from supabase import StorageException
 
-from talentmatch.core.models import CandidateProfile
+from talentmatch.core.models import CandidateProfile, JobRubric, Label, MatchedSkill, Weights
 from talentmatch.db.client import (
     QUERY_ERRORS,
     USER_KEY,
@@ -34,6 +34,8 @@ CONTENT_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+ALREADY_EXISTS = "23505"
+NOT_ALLOWED = "42501"
 UNREACHABLE = "We could not reach the database. Try again in a minute."
 
 
@@ -42,6 +44,30 @@ class MyResume:
     id: str
     file_hash: str
     profile: CandidateProfile
+
+
+@dataclass(frozen=True)
+class OpenJob:
+    id: str
+    title: str
+    company: str
+    location: str
+    rubric: JobRubric
+    weights: Weights
+
+
+@dataclass(frozen=True)
+class MyMatch:
+    """How my CV fits one job."""
+
+    job_id: str
+    score: float
+    label: Label
+    matched_skills: list[MatchedSkill]
+    missing_must_have: list[str]
+    missing_nice_to_have: list[str]
+    tip: str
+    inputs_hash: str | None
 
 
 class Data:
@@ -139,6 +165,55 @@ class Data:
         self.require_role("candidate")
         self._delete_resume(resume_id)
 
+    def open_jobs(self) -> list[OpenJob]:
+        """Return the open jobs that can be scored, as the pipeline sees them."""
+        self.require_role("candidate")
+        rows = _run(
+            self._client.table("jobs")
+            .select("id, title, company, location, rubric, weights")
+            .eq("is_open", True)
+            .not_.is_("rubric", None)
+            .execute
+        )
+        return _readable(rows, _open_job)
+
+    def my_matches(self, resume_id: str) -> list[MyMatch]:
+        self.require_role("candidate")
+        rows = _run(
+            self._client.table("matches")
+            .select(
+                "id, job_id, score, label, matched_skills, missing_skills, tip, "
+                "inputs_hash:breakdown->>inputs_hash"
+            )
+            .eq("resume_id", resume_id)
+            .execute
+        )
+        return _readable(rows, _my_match)
+
+    def my_applications(self) -> set[str]:
+        """Return the ids of the jobs I applied to."""
+        self.require_role("candidate")
+        query = self._client.table("applications").select("job_id")
+        return {row["job_id"] for row in _run(query.eq("candidate_id", self.user.id).execute)}
+
+    def apply(self, job_id: str) -> None:
+        """Apply to a job. Doing it twice, for example in two tabs, changes nothing."""
+        self.require_role("candidate")
+        row = {"candidate_id": self.user.id, "job_id": job_id}
+        try:
+            self._client.table("applications").insert(row).execute()
+        except QUERY_ERRORS as error:
+            code = getattr(error, "code", None)
+            if code == ALREADY_EXISTS:
+                return
+            closed = "This job is no longer open."
+            raise _data_error(error, {NOT_ALLOWED: closed}) from error
+
+    def withdraw(self, job_id: str) -> None:
+        self.require_role("candidate")
+        query = self._client.table("applications").delete().eq("candidate_id", self.user.id)
+        _run(query.eq("job_id", job_id).execute)
+
     def _upload(self, data: bytes, ext: str) -> str:
         """Store a file in the user's own folder and return its path."""
         path = f"{self.user.id}/{uuid.uuid4()}.{ext}"
@@ -181,12 +256,54 @@ class Data:
             logger.warning("Could not remove a file: %s", type(error).__name__)
 
 
-def _run(call: Callable[[], Any], messages: dict[str, str] | None = None) -> list[dict[str, Any]]:
-    """Run a query and return its rows. `messages` maps a Postgres error code to a plain text."""
+def _run(call: Callable[[], Any]) -> list[dict[str, Any]]:
+    """Run a query and return its rows."""
     try:
         return call().data
     except QUERY_ERRORS as error:
-        # Only the kind of error: Postgres may quote the whole row, personal details included.
-        code = getattr(error, "code", None)
-        logger.warning("Query failed: %s %s", type(error).__name__, code)
-        raise DataError((messages or {}).get(code, UNREACHABLE)) from error
+        raise _data_error(error) from error
+
+
+def _data_error(error: Exception, messages: Mapping[str, str] | None = None) -> DataError:
+    """`messages` maps a Postgres error code to a plain text for the visitor."""
+    # Only the kind of error: Postgres may quote the whole row, personal details included.
+    code = getattr(error, "code", None)
+    logger.warning("Query failed: %s %s", type(error).__name__, code)
+    return DataError((messages or {}).get(code, UNREACHABLE))
+
+
+def _readable[Item](
+    rows: Iterable[dict[str, Any]], read: Callable[[dict[str, Any]], Item]
+) -> list[Item]:
+    """Skip rows with unreadable JSON: one bad row must not break a whole page."""
+    items = []
+    for row in rows:
+        try:
+            items.append(read(row))
+        except ValidationError as error:
+            logger.warning("Skipped row %s: %d problems", row["id"], error.error_count())
+    return items
+
+
+def _open_job(row: dict[str, Any]) -> OpenJob:
+    return OpenJob(
+        id=row["id"],
+        title=row["title"],
+        company=row["company"] or "",
+        location=row["location"] or "",
+        rubric=JobRubric.model_validate(row["rubric"]),
+        weights=Weights.model_validate(row["weights"]),
+    )
+
+
+def _my_match(row: dict[str, Any]) -> MyMatch:
+    return MyMatch(
+        job_id=row["job_id"],
+        score=row["score"],
+        label=row["label"],
+        matched_skills=[MatchedSkill.model_validate(skill) for skill in row["matched_skills"]],
+        missing_must_have=row["missing_skills"]["must_have"],
+        missing_nice_to_have=row["missing_skills"]["nice_to_have"],
+        tip=row["tip"] or "",
+        inputs_hash=row["inputs_hash"],
+    )

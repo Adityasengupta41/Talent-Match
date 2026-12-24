@@ -6,8 +6,9 @@ Every text comes from a CV, a job or a model, so each one is escaped here before
 from collections.abc import Iterable, Sequence
 from html import escape
 
-from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence
+from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence, MatchedSkill
 from talentmatch.core.scoring import years_of_experience
+from talentmatch.ui.job_list import RankedJob
 
 EDUCATION_NAMES = {
     EducationLevel.NONE: "Not stated",
@@ -61,3 +62,40 @@ def profile_card(profile: CandidateProfile) -> str:
         f"{chip_row('Skills (click one to see the proof)', known, 'No skills found')}"
         f"{chip_row('Still learning', learning)}</div>"
     )
+
+
+def job_card(item: RankedJob) -> str:
+    job, match = item.job, item.match
+    place = " · ".join(part for part in (job.company, job.location) if part)
+    tip = f'<div class="note">{escape(match.tip)}</div>' if match.tip else ""
+    return (
+        f"{card_head(job.title, place, match.score, match.label)}"
+        f"{matched_row(match.matched_skills)}"
+        f"{missing_rows(match.missing_must_have, match.missing_nice_to_have)}{tip}"
+    )
+
+
+def card_head(title: str, subtitle: str, score: float, label: str, tag: str = "") -> str:
+    """The score is rounded down: 74.99 is a Stretch, and "75" would look like an Apply."""
+    tag_html = f' <span class="tag">{escape(tag)}</span>' if tag else ""
+    return (
+        f'<div class="card-head"><div><h3>{escape(title)}</h3>'
+        f'<span class="muted">{escape(subtitle)}</span>{tag_html}</div>'
+        f'<div class="card-score"><strong>{int(score)}</strong><small>/100</small><br>'
+        f'<span class="badge-{label.lower()}">{label}</span></div></div>'
+    )
+
+
+def matched_row(matches: Iterable[MatchedSkill]) -> str:
+    chips = []
+    for match in matches:
+        similar = f" · similar to {match.similar_to}" if match.similar_to else ""
+        evidence = Evidence(quote=match.quote, section=match.section)
+        chips.append(evidence_chip(match.skill + similar, [evidence], "good"))
+    return chip_row("Matched skills (click one to see the proof)", chips, "None yet")
+
+
+def missing_rows(must_have: Iterable[str], nice_to_have: Iterable[str]) -> str:
+    must = [chip(name, "must") for name in must_have]
+    nice = [chip(name, "nice") for name in nice_to_have]
+    return chip_row("Missing must-haves", must) + chip_row("Missing nice-to-haves", nice)

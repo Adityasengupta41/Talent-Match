@@ -3,6 +3,7 @@
 Pages under `app/` must never import this module.
 """
 
+import itertools
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 RESUME_BUCKET = "resumes"
 TIMEOUT_SECONDS = 20
+USERS_PER_PAGE = 100
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,38 @@ class AdminRepo:
                 return False
             raise
         return True
+
+    def user_id(self, email: str) -> str | None:
+        """Look a user up by email, for the seed scripts."""
+        for page in itertools.count(1):
+            users = self._client.auth.admin.list_users(page=page, per_page=USERS_PER_PAGE)
+            found = next((user.id for user in users if user.email == email), None)
+            if found or len(users) < USERS_PER_PAGE:
+                return found
+
+    def job_titles(self, recruiter_id: str) -> set[str]:
+        query = self._client.table("jobs").select("title").eq("recruiter_id", recruiter_id)
+        return {row["title"] for row in _run(query.execute).data}
+
+    def add_job(
+        self,
+        recruiter_id: str,
+        title: str,
+        company: str,
+        location: str,
+        raw_jd: str,
+        rubric: JobRubric,
+    ) -> None:
+        """Post an open job for a recruiter, for the seed scripts. Pages use Data instead."""
+        row = {
+            "recruiter_id": recruiter_id,
+            "title": title,
+            "company": company,
+            "location": location,
+            "raw_jd": raw_jd,
+            "rubric": rubric.model_dump(mode="json"),
+        }
+        _run(self._client.table("jobs").insert(row).execute)
 
     def resume_file(self, resume_id: str) -> ResumeFile | None:
         rows = _run(

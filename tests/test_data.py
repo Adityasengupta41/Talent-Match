@@ -3,7 +3,7 @@ from typing import Any
 import httpx
 import pytest
 from fakes import FakeSupabase, MemorySupabase
-from samples import make_profile
+from samples import make_profile, make_rubric
 from supabase import PostgrestAPIError
 
 from talentmatch.db.client import CLIENT_KEY, current_user, sign_in
@@ -156,6 +156,11 @@ CANDIDATE_CALLS = [
     ("upload_my_file", b"file", "pdf"),
     ("insert_my_resume", "path", "hash"),
     ("delete_my_resume", "id"),
+    ("open_jobs",),
+    ("my_matches", "id"),
+    ("my_applications",),
+    ("apply", "job"),
+    ("withdraw", "job"),
 ]
 
 
@@ -164,6 +169,43 @@ def test_a_recruiter_cannot_use_candidate_methods(call: tuple[Any, ...]) -> None
     data, _ = make_data("recruiter")
     with pytest.raises(PermissionError, match="Only a candidate"):
         getattr(data, call[0])(*call[1:])
+
+
+def test_applying_twice_makes_one_application() -> None:
+    data, db = make_data("candidate")
+    data.apply("job")
+    data.apply("job")
+    assert len(db.tables["applications"]) == 1
+    assert data.my_applications() == {"job"}
+    data.withdraw("another job")
+    assert data.my_applications() == {"job"}
+    data.withdraw("job")
+    assert data.my_applications() == set()
+
+
+def test_applying_to_a_closed_job_says_so_and_an_outage_does_not() -> None:
+    data, db = make_data("candidate")
+    db.error = PostgrestAPIError({"code": "42501", "message": "raw detail"})
+    with pytest.raises(DataError, match="no longer open"):
+        data.apply("job")
+    db.error = httpx.ConnectError("raw detail")
+    with pytest.raises(DataError, match="could not reach"):
+        data.apply("job")
+
+
+def test_open_jobs_skips_closed_and_unreadable_ones() -> None:
+    data, db = make_data("candidate")
+    good = {
+        "title": "Nurse",
+        "company": None,
+        "location": "Kolkata",
+        "rubric": make_rubric(["triage"]).model_dump(mode="json"),
+        "weights": {"skills": 1, "experience": 0, "education": 0},
+    }
+    for changes in ({}, {"is_open": False}, {"rubric": None}, {"rubric": {"title": 1}}):
+        db.tables["jobs"].append(db.defaults("jobs") | good | changes)
+    jobs = data.open_jobs()
+    assert [(job.title, job.company, job.location) for job in jobs] == [("Nurse", "", "Kolkata")]
 
 
 def test_a_login_that_ended_stops_the_next_call() -> None:
