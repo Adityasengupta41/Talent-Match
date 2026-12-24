@@ -42,11 +42,11 @@ If `parse_job` fails, let the recruiter fill the rubric by hand instead of block
 
 1. Upload up to 30 PDF or DOCX files at once.
 2. For each file: check type and size; skip it if its hash is already in this job ("duplicate"); upload; insert the row; run `process_resume`.
-3. Respect the Groq limits in `CLAUDE.md`. Process files one by one and pace parsing calls to at most 10 per minute; files already parsed (same hash) cost nothing. Before starting, show the estimated time and how many new parses it needs. If the daily limit runs out, stop cleanly, keep what finished, and say how many files are left.
+3. Respect the Groq limits in `CLAUDE.md`. One resume parse uses about 3,500 tokens, so the **token** limit (8,000 per minute) binds first: about 2 parses a minute, and roughly 55 a day. Process files one by one and pace by both requests and tokens (track the tokens each reply reports; stay under about 7,000 per rolling minute and 10 requests per minute). Files already parsed (same hash) cost nothing. Before starting, show how many new parses it needs and a realistic time estimate (for example "18 new resumes, about 9 minutes"). If the daily limit runs out, stop cleanly, keep what finished, and say how many files are left.
 4. Show a results table: file name → added / duplicate / failed (with the reason, such as "scanned PDF, no text").
 5. Run `score_job` once at the end, not once per file.
 
-**Tests:** duplicate detection; pacing (with a fake clock, 12 new files never send more than 10 parse calls in one minute); one failed file does not stop the rest; `score_job` runs once per batch.
+**Tests:** duplicate detection; pacing (with a fake clock and fake token counts, 12 new files never exceed 10 calls or 7,000 tokens in any rolling minute); one failed file does not stop the rest; `score_job` runs once per batch.
 
 **Self-review:** check all of this step's code and tell me what you found.
 

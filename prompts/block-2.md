@@ -97,6 +97,11 @@ Add `MatchResult` (score, label, component scores, must-have multiplier, matched
 
 ## Step 2.3: Embeddings and scoring
 
+**First, two small follow-ups from Step 2.2** (part of this step's commit):
+
+- **Section labels.** The model sometimes labels a course list ("Courses: Python, Advanced Python, OOP") as `projects`. Add `courses` and `certifications` to the `Evidence.section` choices and describe each in the parse prompt. Also, in code, treat a quote that is mostly a comma-separated list of short items as list evidence (like `skills`), whatever section the model gave it. Test both.
+- **Steadier parsing.** The skill list varies between calls on the same resume. Set temperature to 0 for both parse calls (check how the installed `groq` package takes it for `GROQ_MODEL`). Results are cached per file hash anyway; this just makes the first result more repeatable.
+
 **`core/embeddings.py`.**
 
 - `Embedder` wrapping fastembed `BAAI/bge-small-en-v1.5`. Load once per process, lazily and thread-safely. `embed(texts) -> np.ndarray` of normalised vectors. Cache vectors for repeated short texts such as skill names.
@@ -111,11 +116,13 @@ Add `MatchResult` (score, label, component scores, must-have multiplier, matched
 - **Education:** 1 if met, 0.5 if one level below, otherwise 0. 1 when nothing is required.
 - **Score:** `100 × (weights · components) × 0.75 ^ (number of missing must-haves)`, rounded to 2 decimals.
 - **Label:** Apply ≥ 75, Stretch 50–74.99, Skip < 50.
-- For each matched skill keep its best quote, preferring sections `experience` and `projects` over `skills`.
+- **Learning skills never match.** A skill with `learning=True` is ignored when matching rubric skills. Return the rubric skills that only a learning skill would have matched as `learning_overlap` in the result, so the tip and verdict can say "learning RAG" without it counting.
+- **Education in progress counts in full** for the education component (a final-year B.Tech student meets "Bachelor"). Pass `education_in_progress` through to the result so the verdict can say "final-year B.Tech student" rather than implying a finished degree.
+- For each matched skill keep its best quote, preferring `experience`, then `projects`, then everything else (`skills`, `courses`, `certifications`, list-like quotes).
 - `inputs_hash`: a hash of profile, rubric, weights and `SCORING_VERSION`. The pipeline uses it to skip work that has not changed.
 - `score(profile, rubric, weights, embedder) -> MatchResult`. Pure: no network, no database.
 
-**Tests** with a fake embedder (fixed vectors): each component's maths, the must-have penalty, label boundaries (74.99 / 75), empty rubric, weights that do not sum to 1 get normalised, the best quote prefers experience, same inputs give the same hash and a weight change gives a new one.
+**Tests** with a fake embedder (fixed vectors): learning skills never count as a match and appear in `learning_overlap`; an in-progress Bachelor meets a Bachelor requirement; each component's maths, the must-have penalty, label boundaries (74.99 / 75), empty rubric, weights that do not sum to 1 get normalised, the best quote prefers experience, same inputs give the same hash and a weight change gives a new one.
 
 **Self-review:** check all of this step's code and tell me what you found.
 
