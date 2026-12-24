@@ -22,6 +22,7 @@ from talentmatch.core.models import (
     Skill,
     WorkPeriod,
 )
+from talentmatch.core.scoring import normalise_name
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +55,21 @@ Today is {today}.
   course, bootcamp or training covered. Check every section of the resume, in order. A list counts
   even if it has no heading of its own.
   line: the whole list, with its heading if it has one, copied character for character, once.
-  items: every comma-separated item in it, in the resume's own wording. Skip no item, never merge
-  items, and never replace them with a group name. At most 60 items over all lists.
+  entries: every comma-separated item in it, in the resume's own wording. Skip no item, never merge
+  items, and never replace them with a group name. At most 60 entries over all lists.
   A certificate, licence or registration on a line of its own is also a list: line is that line,
-  and its one item is the name as written, without the year.
-- used_skills: up to 15 skills that the work experience or project text shows in use: tools,
-  methods, languages, licences and professional abilities. If a list has the skill, use the same
-  name as there. Otherwise use a short common name.
+  and its one entry is the name as written, without the year.
+  A project line that only names what was done is a list too. "Farm study: soil sampling and crop
+  rotation on 40 plots with QGIS" has the entries soil sampling, crop rotation and QGIS.
+- used_skills: up to 20 skills that the work experience or project text shows in use: tools,
+  methods, languages, licences and professional abilities. Go through the projects sentence
+  by sentence, then the jobs. First give the skills that no list has: every method, technique and
+  activity the text names, not only its tools. Then give skills from the lists, under the same name
+  as there.
+  Call each skill what a skills list would call it, in 1 to 4 words, and never describe a task. Keep
+  it specific: "gas chromatography", not "chemistry".
+  One skill per entry: where "and" joins two, give both.
+  Give only what the person did. "Reminded clients to file taxes" gives no skill at all.
   evidence: 1 or 2 quotes for each skill. Copy each quote character for character from one
   continuous passage, at most 15 words. Never reword, shorten with dots or join passages.
 - Interests and goals are not skills.
@@ -92,8 +101,12 @@ JOB_PROMPT = """You extract the requirements from a job description. The job can
 
 - title: the job title.
 - must_have_skills: skills the text requires. nice_to_have_skills: skills it calls optional,
-  preferred or a bonus. If it does not say which, treat a skill as must-have. One skill per
-  entry. Leave out years of experience, degrees and general praise words.
+  preferred or a bonus. If it does not say which, treat a skill as must-have. Leave out
+  years of experience, degrees and general praise words.
+  One skill per entry. Split skills joined by "and", a comma or a slash if a person can have one
+  without the other: "scheduling and budgeting" is two entries. But details after a colon or in
+  brackets belong to the skill before them: "Accounting: ledgers, invoicing" is one entry,
+  Accounting, and the details are its first aliases.
   name: the skill in the job's own wording, kept short.
   is_tool: true for a named product, platform, programming language or framework, such as Tableau,
   Excel, Docker, Linux or C++. false for an ability, method or field, such as spreadsheets,
@@ -133,7 +146,7 @@ class SkillList(BaseModel):
     line: str
     section: Section
     learning: bool
-    items: list[str]
+    entries: list[str]  # not "items": the model confuses that with the schema's own keyword
 
 
 class WorkEntry(BaseModel):
@@ -266,7 +279,7 @@ def _listed_skills(lists: Iterable[SkillList], resume_line: str) -> Iterator[Ski
     """Turn each item of a list into its own skill, with the shared line as its quote."""
     for skill_list in lists:
         line = _find_quote(skill_list.line, resume_line) or ""
-        for item in skill_list.items:
+        for item in skill_list.entries:
             # An item the line does not hold must prove itself. That way a miscopied line does not
             # lose its items, and a real line does not vouch for an invented one.
             quote = line if _find_quote(item, line) else item
@@ -275,7 +288,10 @@ def _listed_skills(lists: Iterable[SkillList], resume_line: str) -> Iterator[Ski
 
 
 def _proven_skills(skills: Iterable[Skill], resume_line: str) -> list[Skill]:
-    """Merge duplicate skills and drop every quote, then every skill, the resume does not back."""
+    """Merge duplicate skills and drop every quote, then every skill, the resume does not back.
+
+    Names are compared as scoring does, so "First aid" and "First Aid certificate" are one skill.
+    """
     merged: dict[str, Skill] = {}
     for skill in skills:
         name = _one_line(skill.name)
@@ -286,7 +302,7 @@ def _proven_skills(skills: Iterable[Skill], resume_line: str) -> list[Skill]:
         ]
         if not name or not found:
             continue
-        kept = merged.setdefault(name.casefold(), Skill(name=name, evidence=[], learning=True))
+        kept = merged.setdefault(normalise_name(name), Skill(name=name, evidence=[], learning=True))
         # One proven use elsewhere is enough: the skill is then no longer only being learned.
         kept.learning = kept.learning and skill.learning
         for item in found:

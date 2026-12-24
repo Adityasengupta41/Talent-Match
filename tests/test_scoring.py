@@ -199,6 +199,11 @@ def test_a_skill_the_job_names_does_not_prove_a_similar_one() -> None:
     assert result.missing_nice_to_have == ["ledger keeping"]
 
 
+def test_training_others_in_a_skill_is_not_the_skill() -> None:
+    result = score(profile(skill("Sales training")), rubric(["Sales"]), Weights(), EMBEDDER)
+    assert how(result) == []
+
+
 def test_generic_words_do_not_make_a_phrase() -> None:
     # The fixed model raises a KeyError if either name is embedded.
     owned = profile(skill("JavaScript development"), skill("account books"))
@@ -251,6 +256,9 @@ def test_an_alias_matches_only_by_name_never_by_similarity(wanted: str) -> None:
         ("Oracle Database", "Oracle"),
         ("Apache Spark framework", "Spark"),
         ("Front-end development", "front end"),
+        ("First Aid certificate", "First aid"),
+        ("Basic Life Support certification", "Basic Life Support"),
+        ("Food safety course", "Food safety"),
     ],
 )
 def test_generic_endings_and_vendors_are_ignored_everywhere(longer: str, shorter: str) -> None:

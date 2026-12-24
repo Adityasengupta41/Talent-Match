@@ -25,7 +25,7 @@ from talentmatch.core.models import (
 )
 
 # Raise this with every change that can alter a result. Stored matches are then scored again.
-SCORING_VERSION = "3"
+SCORING_VERSION = "4"
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,9 @@ GENERIC_ENDINGS = frozenset(
         "library",
         "tools",
         "software",
+        "certificate",
+        "certification",
+        "course",
     ]
 )
 VENDORS = frozenset(["adobe", "microsoft", "ms", "google", "amazon", "apache", "oracle"])
@@ -134,7 +137,7 @@ def _match(
     owned = [(spelling, skill) for skill in skills for spelling in _spellings(skill.name)]
     by_name: dict[str, Skill] = {}
     for spelling, skill in owned:
-        by_name.setdefault(_normalise(spelling), skill)
+        by_name.setdefault(normalise_name(spelling), skill)
     named = {name: _match_by_name([name, *aliases.get(name, [])], by_name) for name in wanted}
     # A skill the job itself names is not proof of another one: B2B sales does not show SaaS sales.
     taken = {match.matched_to for match in named.values() if match}
@@ -149,7 +152,7 @@ def _match_by_name(names: Sequence[str], by_name: Mapping[str, Skill]) -> Matche
     """`names` holds the job skill first, then its aliases."""
     for name in names:
         for spelling in _spellings(name):
-            skill = by_name.get(_normalise(spelling))
+            skill = by_name.get(normalise_name(spelling))
             if skill:
                 method = "exact" if name == names[0] else "alias"
                 return _matched_skill(names[0], name, skill, method)
@@ -203,7 +206,7 @@ def _matched_skill(
     )
 
 
-def _normalise(name: str) -> str:
+def normalise_name(name: str) -> str:
     """The form in which all names are compared: "Adobe Photoshop" and "photoshop" are equal.
 
     Ignores case, spacing, dashes, slashes and end punctuation. C, C++ and C# stay apart.

@@ -194,8 +194,28 @@ def test_duplicate_skills_merge_and_keep_all_their_quotes() -> None:
     ]
 
 
+def test_a_skill_and_its_certificate_are_one_skill() -> None:
+    line = "Skills: First Aid, Food safety. Certificates: First Aid certificate, Food safety course"
+    first_aid, certificate = skill("First Aid", "First Aid"), "First Aid certificate"
+    parsed = parse_resume(
+        line,
+        FakeLLM(
+            resume_reply(
+                first_aid,
+                skill("Food safety course", "Food safety course", section="courses"),
+                skill(certificate, certificate, section="certifications"),
+                skill("Food safety", "Food safety", section="skills"),
+            )
+        ),
+    )
+    assert [(s.name, [e.quote for e in s.evidence]) for s in parsed.skills] == [
+        ("First Aid", ["First Aid", "First Aid certificate"]),
+        ("Food safety course", ["Food safety course", "Food safety"]),
+    ]
+
+
 def skill_list(line: str, *items: str, learning: bool = False) -> dict[str, Any]:
-    return {"line": line, "section": "skills", "learning": learning, "items": list(items)}
+    return {"line": line, "section": "skills", "learning": learning, "entries": list(items)}
 
 
 def test_each_list_item_becomes_a_skill_quoting_the_shared_line() -> None:
