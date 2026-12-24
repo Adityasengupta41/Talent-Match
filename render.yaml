@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: talentmatch
+    runtime: python
+    plan: free
+    region: singapore
+    # The warm-up downloads the embedding model now, so that the first visitor does not wait for it.
+    buildCommand: uv sync --frozen --no-dev && uv run --no-sync talentmatch warmup
+    startCommand: uv run --no-sync streamlit run app/Home.py --server.port $PORT --server.address 0.0.0.0
+    healthCheckPath: /_stcore/health
+    envVars:
+      # uv installs its own Python. Render's docs do not say that files outside the project
+      # folder survive from the build to the running server, so keep it inside.
+      - key: UV_PYTHON_INSTALL_DIR
+        value: /opt/render/project/src/.uv-python
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

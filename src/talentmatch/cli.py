@@ -1,4 +1,4 @@
-"""Command line entry point: `talentmatch doctor`, `talentmatch rank` and `talentmatch evaluate`."""
+"""Command line entry point: `talentmatch doctor`, `rank`, `evaluate`, `warmup` and `smoke`."""
 
 import argparse
 import hashlib
@@ -36,6 +36,7 @@ from talentmatch.core.parsing import ParseFailed, parse_job, parse_resume
 from talentmatch.core.pipeline import TOP_VERDICTS
 from talentmatch.core.scoring import SCORING_VERSION, score
 from talentmatch.db.admin import RESUME_BUCKET, AdminRepo, get_admin_repo
+from talentmatch.logs import setup_logging
 
 TIMEOUT_SECONDS = 20
 # Holds personal details, so it must stay out of git. Delete it after changing a parse prompt.
@@ -43,6 +44,9 @@ PARSED_CACHE_DIR = PROJECT_ROOT / ".cache" / "parsed"
 SEED_DIR = PROJECT_ROOT / "seed"
 EVALUATION_REPORT = PROJECT_ROOT / "docs" / "evaluation.md"
 PICKS_PER_JOB = 3
+# Render's free plan stops an idle server, and starting it again can take over a minute.
+COLD_START_SECONDS = 120
+SMOKE_RETRY_SECONDS = 3
 
 Check = tuple[str, Callable[[], str]]
 
@@ -162,6 +166,60 @@ def doctor() -> int:
             ("Embeddings", lambda: check_embeddings(load_embedding_model)),
         ]
         return 0 if run_checks(checks, secret_values(settings)) else 1
+
+
+def warmup(load_model: Callable[[], EmbeddingModel] = load_embedding_model) -> int:
+    """Download the embedding model during the build, so that no visitor waits for it."""
+    try:
+        print(f"OK    Embeddings: {check_embeddings(load_model)}")
+    except CHECK_ERRORS as error:
+        print(f"FAIL  Embeddings: {type(error).__name__}: {error}")
+        return 1
+    return 0
+
+
+def smoke(
+    url: str,
+    http: httpx.Client,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Wait for a running app to wake up, then check that its page loads."""
+    base = url.rstrip("/")
+    deadline = clock() + COLD_START_SECONDS
+    # The body counts too: while a server wakes up, its host may answer 200 with a waiting page.
+    while (problem := _page_problem(http, f"{base}/_stcore/health", "ok")) is not None:
+        if clock() + SMOKE_RETRY_SECONDS > deadline:
+            print(f"FAIL  Health: {problem}, after waiting {COLD_START_SECONDS} s")
+            return 1
+        sleep(SMOKE_RETRY_SECONDS)
+    print("OK    Health: the server answers")
+    problem = _page_problem(http, f"{base}/", '<div id="root">')
+    if problem is not None:
+        print(f"FAIL  Page: {problem}")
+        return 1
+    print("OK    Page: the HTML loads")
+    return 0
+
+
+def _page_problem(http: httpx.Client, url: str, expected: str) -> str | None:
+    try:
+        response = http.get(url)
+    except httpx.HTTPError as error:
+        return f"{type(error).__name__}: {error}"
+    if response.status_code != 200:
+        return f"answered {response.status_code}, expected 200"
+    return None if expected in response.text else "answered 200, but not with the app's own reply"
+
+
+def _web_url(text: str) -> str:
+    try:
+        url = httpx.URL(text)
+    except httpx.InvalidURL as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    if url.scheme not in ("http", "https") or not url.host:
+        raise argparse.ArgumentTypeError("give the full address, such as https://example.com")
+    return text
 
 
 def rank(
@@ -484,11 +542,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     rank_parser.add_argument("--jd", type=Path, required=True, help="job description, a text file")
     rank_parser.add_argument("--resumes", type=Path, required=True, help="folder of PDF and DOCX")
     commands.add_parser("evaluate", help="compare the sample rankings with seed/expected.md")
+    commands.add_parser("warmup", help="download the embedding model")
+    smoke_parser = commands.add_parser("smoke", help="check that a running app answers")
+    smoke_parser.add_argument("url", type=_web_url, help="such as http://localhost:8501")
     arguments = parser.parse_args(argv)
+    setup_logging()
     # The Windows console may lack a character that a model or a resume uses.
     sys.stdout.reconfigure(errors="replace")
     if arguments.command == "doctor":
         return doctor()
+    if arguments.command == "warmup":
+        return warmup()
+    if arguments.command == "smoke":
+        with httpx.Client(timeout=TIMEOUT_SECONDS, follow_redirects=True) as http:
+            return smoke(arguments.url, http)
     if arguments.command == "evaluate":
         return evaluate(get_embedder())
     try:
