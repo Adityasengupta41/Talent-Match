@@ -17,7 +17,7 @@ from talentmatch.config import (
     SettingsError,
     get_settings,
 )
-from talentmatch.db.admin import RESUME_BUCKET, AdminRepo, create_admin_client
+from talentmatch.db.admin import RESUME_BUCKET, AdminRepo, get_admin_repo
 
 TIMEOUT_SECONDS = 20
 
@@ -136,10 +136,7 @@ def doctor() -> int:
     with httpx.Client(timeout=TIMEOUT_SECONDS) as http:
         checks: list[Check] = [
             ("Supabase anon key", lambda: check_anon_key(settings, http)),
-            (
-                "Supabase secret key",
-                lambda: check_secret_key(lambda: AdminRepo(create_admin_client(settings))),
-            ),
+            ("Supabase secret key", lambda: check_secret_key(get_admin_repo)),
             (
                 "Groq",
                 lambda: check_groq(

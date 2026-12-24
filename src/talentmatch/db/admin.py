@@ -3,9 +3,13 @@
 Pages under `app/` must never import this module.
 """
 
+from functools import lru_cache
+
+from supabase import AuthError as SupabaseAuthError
 from supabase import Client, ClientOptions, create_client
 
-from talentmatch.config import Settings
+from talentmatch.config import Settings, get_settings
+from talentmatch.db.client import EMAIL_TAKEN_CODES, Role, check_role
 
 RESUME_BUCKET = "resumes"
 TIMEOUT_SECONDS = 20
@@ -39,3 +43,27 @@ class AdminRepo:
         response = self._client.table("profiles").select("id").limit(1).execute()
         self._client.storage.get_bucket(RESUME_BUCKET)
         return len(response.data)
+
+    def create_user(self, email: str, password: str, role: Role, full_name: str) -> bool:
+        """Create a confirmed user. Returns False, changing nothing, if the email exists."""
+        check_role(role)
+        try:
+            self._client.auth.admin.create_user(
+                {
+                    "email": email,
+                    "password": password,
+                    "email_confirm": True,
+                    "user_metadata": {"role": role, "full_name": full_name},
+                }
+            )
+        except SupabaseAuthError as error:
+            if error.code in EMAIL_TAKEN_CODES:
+                return False
+            raise
+        return True
+
+
+@lru_cache
+def get_admin_repo() -> AdminRepo:
+    """The process-wide repo. Sharing is safe because it is not tied to any user."""
+    return AdminRepo(create_admin_client(get_settings()))
