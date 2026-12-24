@@ -34,6 +34,12 @@ VECTORS = {
     "simple sums": [0.6, 0, 0.8, 0],
     "Retrieval (RAG)": [0, 0, 0, 1],
     "Ledgers (triage)": [0, 0, 0, 1],
+    # "First aid" is close to "life support" (0.9) and "wound care" (0.8). "minor injuries" is
+    # close to "wound care" only (0.76).
+    "First aid": [0, 1, 0, 0],
+    "life support": [0, 0.9, 0.436, 0],
+    "wound care": [0, 0.8, 0, 0.6],
+    "minor injuries": [0.65, 0.608, 0, 0.456],
 }
 
 
@@ -113,6 +119,52 @@ def test_a_similar_skill_matches_and_a_less_similar_one_does_not() -> None:
     far = score(profile(skill("simple sums")), job, Weights(), EMBEDDER)
     assert far.matched_skills == []
     assert far.missing_must_have == ["ledger keeping"]
+
+
+def test_a_similar_skill_earns_half_the_credit_and_half_the_penalty() -> None:
+    owned = profile(skill("account books"), skill("triage"))
+    must = score(owned, rubric(["ledger keeping", "triage"]), Weights(), EMBEDDER)
+    assert must.components.skills == 0.75
+    assert must.must_have_multiplier == 0.875
+    assert must.score == round(100 * (0.5 * 0.75 + 0.5) * 0.875, 2)
+    assert (must.missing_must_have, must.matched_skills[0].similar_to) == ([], "account books")
+    assert must.matched_skills[1].similar_to is None
+    nice = score(owned, rubric(["triage"], ["ledger keeping"]), Weights(), EMBEDDER)
+    assert nice.components.skills == pytest.approx(2.5 / 3)
+    assert nice.must_have_multiplier == 1
+
+
+def test_first_aid_cannot_clear_both_wound_care_and_life_support() -> None:
+    for must in (["wound care", "life support"], ["life support", "wound care"]):
+        result = score(profile(skill("First aid")), rubric(must), Weights(), EMBEDDER)
+        assert how(result) == [("life support", "First aid", "phrase", None)]
+        assert result.missing_must_have == ["wound care"]
+        assert result.must_have_multiplier == 0.75 * 0.875
+
+
+def test_a_skill_left_over_goes_to_the_next_closest_one() -> None:
+    owned = profile(skill("First aid"), skill("minor injuries"))
+    result = score(owned, rubric(["wound care"], ["life support"]), Weights(), EMBEDDER)
+    assert how(result) == [
+        ("wound care", "minor injuries", "phrase", None),
+        ("life support", "First aid", "phrase", None),
+    ]
+
+
+def test_the_closest_skill_wins_whatever_the_order() -> None:
+    near, nearer = skill("minor injuries"), skill("First aid")
+    for owned in ([near, nearer], [nearer, near]):
+        result = score(profile(*owned), rubric(["wound care"]), Weights(), EMBEDDER)
+        assert how(result) == [("wound care", "First aid", "phrase", None)]
+
+
+def test_a_job_skill_matched_by_name_does_not_use_up_a_similar_one() -> None:
+    owned = profile(skill("life support"), skill("First aid"))
+    result = score(owned, rubric(["life support", "wound care"]), Weights(), EMBEDDER)
+    assert how(result) == [
+        ("life support", "life support", "exact", None),
+        ("wound care", "First aid", "phrase", None),
+    ]
 
 
 def how(result: MatchResult) -> list[tuple[str, str, str, str | None]]:

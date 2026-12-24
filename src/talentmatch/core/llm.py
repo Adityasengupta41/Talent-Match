@@ -66,6 +66,8 @@ sentences, 60 words at most.
   lacks it. "Still learning" never counts as having it.
 - Never call a skill missing if a "Has these" line lists it, or the reverse. Say that all or none of
   the nice-to-haves are there only if the counts say so.
+- "Similar to X" means the CV shows X, not the skill the job asks for. Say it that way, and never
+  that the candidate has the job's skill.
 - If the degree is still being studied, say so. Never call it finished.
 - Nobody has checked the deal-breakers. If you mention one, say it needs checking.
 - Do not state a score. Say "the candidate" or "they", never he or she."""
@@ -264,9 +266,11 @@ def verdict_template(rubric: JobRubric, result: MatchResult) -> str:
     fit = {"Apply": "Strong", "Stretch": "Partial", "Skip": "Weak"}[result.label]
     must = len(rubric.must_have_skills)
     missing = result.missing_must_have
-    skills = (
-        f"has {must - len(missing)} of {must} must-haves" if must else "the job lists no must-haves"
-    )
+    similar = _similar_must_haves(rubric, result)
+    shown = must - len(missing) - len(similar)
+    skills = f"has {shown} of {must} must-haves" if must else "the job lists no must-haves"
+    if similar:
+        skills += f", and partly {_listed(list(map(_shown, similar)), 3)}"
     gap = f"; missing {_names(missing, 3)}" if missing else ""
     sentences = [f"{fit} fit ({_points(result)}/100): {skills}{gap}."]
     if result.components.experience < 1:
@@ -294,6 +298,11 @@ def tip_template(rubric: JobRubric, result: MatchResult) -> str:
         return (
             f"Add evidence of {_short(must[0])} first. Your CV doesn't show {len(must)} "
             "of this job's must-haves."
+        )
+    similar = _similar_must_haves(rubric, result)
+    if similar:
+        return (
+            f"If you have {_short(similar[0].skill)}, name it: your CV only shows a similar skill."
         )
     if nice:
         return f"Your CV shows every must-have. Evidence of {_short(nice[0])} would add to it."
@@ -335,14 +344,14 @@ def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
         f"How much of what the job asks for is met: skills {parts.skills:.0%}, experience "
         f"{parts.experience:.0%} of {_years(rubric)}, education {parts.education:.0%}.",
         f"Degree still being studied: {'yes' if result.education_in_progress else 'no'}.",
-        f"Must-haves matched: {len(must)} of {len(rubric.must_have_skills)}. "
-        f"Nice-to-haves matched: {len(nice)} of {len(rubric.nice_to_have_skills)}.",
+        f"Must-haves matched: {_count(must, len(rubric.must_have_skills))}. "
+        f"Nice-to-haves matched: {_count(nice, len(rubric.nice_to_have_skills))}.",
         wrap_untrusted(
             "resume",
             "\n".join(
                 [
-                    f"Has these must-haves: {_names([match.skill for match in must])}",
-                    f"Has these nice-to-haves: {_names([match.skill for match in nice])}",
+                    f"Has these must-haves: {_listed(list(map(_shown, must)))}",
+                    f"Has these nice-to-haves: {_listed(list(map(_shown, nice)))}",
                     "Quotes that prove them:",
                     *map(_proof, matched[:MAX_QUOTES]),
                 ]
@@ -355,7 +364,23 @@ def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
 
 def _proof(match: MatchedSkill) -> str:
     quote = shorten(match.quote, MAX_QUOTE_CHARACTERS, placeholder="…")
-    return f'- {_short(match.skill)}: "{quote}" ({match.section})'
+    return f'- {_shown(match)}: "{quote}" ({match.section})'
+
+
+def _shown(match: MatchedSkill) -> str:
+    similar = f" (similar to {_short(match.similar_to)})" if match.similar_to else ""
+    return _short(match.skill) + similar
+
+
+def _count(matches: Sequence[MatchedSkill], total: int) -> str:
+    similar = sum(1 for match in matches if match.similar_to)
+    counted = f"{len(matches) - similar} of {total}"
+    return f"{counted}, and {similar} only by a similar skill" if similar else counted
+
+
+def _similar_must_haves(rubric: JobRubric, result: MatchResult) -> list[MatchedSkill]:
+    must = rubric.must_have_skills
+    return [match for match in result.matched_skills if match.similar_to and match.skill in must]
 
 
 def _gap_facts(result: MatchResult) -> list[str]:
@@ -377,8 +402,12 @@ def _years(rubric: JobRubric) -> str:
 
 
 def _names(names: Sequence[str], most: int = MAX_NAMES) -> str:
-    listed = ", ".join(map(_short, names[:most])) or "none"
-    return f"{listed} and {len(names) - most} more" if len(names) > most else listed
+    return _listed([_short(name) for name in names], most)
+
+
+def _listed(texts: Sequence[str], most: int = MAX_NAMES) -> str:
+    listed = ", ".join(texts[:most]) or "none"
+    return f"{listed} and {len(texts) - most} more" if len(texts) > most else listed
 
 
 def _short(name: str) -> str:

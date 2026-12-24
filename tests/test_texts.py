@@ -59,13 +59,15 @@ PROFILE = CandidateProfile(
 )
 
 
-def matched(name: str, quote: str = "Did triage daily") -> MatchedSkill:
+def matched(
+    name: str, quote: str = "Did triage daily", similar_to: str | None = None
+) -> MatchedSkill:
     return MatchedSkill(
         skill=name,
-        matched_to=name,
-        method="exact",
+        matched_to=similar_to or name,
+        method="phrase" if similar_to else "exact",
         alias=None,
-        similarity=None,
+        similarity=0.8 if similar_to else None,
         quote=quote,
         section="experience",
     )
@@ -168,6 +170,22 @@ def test_the_verdict_prompt_tells_must_haves_and_nice_to_haves_apart() -> None:
     assert "Has these must-haves: triage\nHas these nice-to-haves: Excel\n" in prompt
 
 
+def test_similar_skills_are_always_called_similar() -> None:
+    match = result(
+        matched_skills=[matched("triage"), matched("wound care", similar_to="First aid")]
+    )
+    llm = FakeLLM(notes("Fine."))
+    write_verdicts(RUBRIC, {"r": match}, llm)
+    prompt = llm.calls[0].user
+    assert "Must-haves matched: 1 of 3, and 1 only by a similar skill. " in outside_tags(prompt)
+    assert "Has these must-haves: triage, wound care (similar to First aid)\n" in prompt
+    assert '- wound care (similar to First aid): "' in prompt
+    assert verdict_template(RUBRIC, match) == (
+        "Strong fit (82/100): has 1 of 3 must-haves, and partly wound care (similar to First aid); "
+        "missing Docker."
+    )
+
+
 def test_the_tip_prompt_leaves_out_personal_details_and_learning_skills() -> None:
     llm = FakeLLM(notes("Fine."))
     write_tips(PROFILE, {"j": JobMatch(RUBRIC, result())}, llm)
@@ -256,6 +274,13 @@ def test_the_verdict_template_names_every_gap() -> None:
         ({"missing_must_have": ["Docker", "triage"]}, "Add evidence of Docker first."),
         ({"learning_overlap": ["Docker"]}, "Show Docker, which you are learning"),
         ({"missing_must_have": [], "job_lists_no_skills": True}, "lists no skills to compare"),
+        (
+            {
+                "missing_must_have": [],
+                "matched_skills": [matched("wound care", similar_to="First aid")],
+            },
+            "If you have wound care, name it",
+        ),
         ({"missing_must_have": [], "missing_nice_to_have": ["Excel"]}, "Evidence of Excel"),
         (
             {
@@ -277,5 +302,6 @@ def test_tip_templates_fit_with_the_longest_names() -> None:
         {"missing_must_have": [long, long]},
         {"missing_must_have": [long], "learning_overlap": [long]},
         {"missing_must_have": [], "missing_nice_to_have": [long]},
+        {"missing_must_have": [], "matched_skills": [matched("triage", similar_to=long)]},
     ):
         assert len(tip_template(RUBRIC, result(**changes))) <= MAX_TIP_CHARACTERS

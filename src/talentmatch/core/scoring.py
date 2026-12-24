@@ -25,7 +25,7 @@ from talentmatch.core.models import (
 )
 
 # Raise this with every change that can alter a result. Stored matches are then scored again.
-SCORING_VERSION = "2"
+SCORING_VERSION = "3"
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,9 @@ class ScoringConfig:
     phrase_min_words: int = 2
     must_have_weight: int = 2
     missing_must_have_factor: float = 0.75
+    # A similar phrase is weaker proof than the name: half the credit, half the penalty.
+    similar_credit: float = 0.5
+    similar_must_have_factor: float = 0.875
     one_level_below: float = 0.5
     internship_share: float = 0.5  # of a month at work, unless the job counts internships in full
     apply_from: float = 75.0
@@ -78,13 +81,13 @@ def score(
     missing_nice = [skill for skill in rubric.nice_to_have_skills if skill not in matches]
 
     components = ComponentScores(
-        skills=_skills_component(rubric, len(missing_must), len(missing_nice)),
+        skills=_skills_component(rubric, matches),
         experience=_experience_component(
             years_of_experience(profile, rubric.internships_count), rubric.min_years_experience
         ),
         education=_education_component(profile.education_level, rubric.required_education_level),
     )
-    multiplier = CONFIG.missing_must_have_factor ** len(missing_must)
+    multiplier = _must_have_multiplier(rubric, matches)
     weighted = (
         weights.skills * components.skills
         + weights.experience * components.experience
@@ -137,12 +140,9 @@ def _match(
     taken = {match.matched_to for match in named.values() if match}
     phrases = [(s, skill) for s, skill in owned if _is_phrase(s) and skill.name not in taken]
 
-    matches = {}
-    for name in wanted:
-        match = named[name] or _match_by_phrase(name, phrases, embedder)
-        if match:
-            matches[name] = match
-    return matches
+    similar = _match_by_phrase([name for name in wanted if not named[name]], phrases, embedder)
+    matches = {name: named[name] or similar.get(name) for name in wanted}
+    return {name: match for name, match in matches.items() if match}
 
 
 def _match_by_name(names: Sequence[str], by_name: Mapping[str, Skill]) -> MatchedSkill | None:
@@ -157,22 +157,35 @@ def _match_by_name(names: Sequence[str], by_name: Mapping[str, Skill]) -> Matche
 
 
 def _match_by_phrase(
-    name: str, phrases: Sequence[tuple[str, Skill]], embedder: Embedder
-) -> MatchedSkill | None:
+    names: Sequence[str], phrases: Sequence[tuple[str, Skill]], embedder: Embedder
+) -> dict[str, MatchedSkill]:
     """Compare meanings, for phrases only: the model finds "Java" and "Python" nearly the same.
 
     Aliases stay out of this. Each one more is a new chance of a loose match, such as "machine
     vision", an alias of computer vision, with "machine learning".
+
+    The closest pair goes first, and each candidate skill is used once: "first aid" cannot stand
+    for both wound care and life support.
     """
-    wanted = [spelling for spelling in _spellings(name) if _is_phrase(spelling)]
+    wanted = [(spelling, name) for name in names for spelling in _spellings(name)]
+    wanted = [(spelling, name) for spelling, name in wanted if _is_phrase(spelling)]
     if not wanted or not phrases:
-        return None
-    similarities = embedder.embed(wanted) @ embedder.embed([s for s, _ in phrases]).T
-    row, column = np.unravel_index(np.argmax(similarities), similarities.shape)
-    similarity = float(similarities[row, column])
-    if similarity < CONFIG.match_threshold:
-        return None
-    return _matched_skill(name, name, phrases[column][1], "phrase", similarity)
+        return {}
+    similarities = (
+        embedder.embed([s for s, _ in wanted]) @ embedder.embed([s for s, _ in phrases]).T
+    )
+    matches: dict[str, MatchedSkill] = {}
+    used: set[str] = set()
+    for position in np.argsort(-similarities, axis=None, kind="stable"):
+        row, column = np.unravel_index(position, similarities.shape)
+        similarity = float(similarities[row, column])
+        if similarity < CONFIG.match_threshold:
+            break
+        name, skill = wanted[row][1], phrases[column][1]
+        if name not in matches and skill.name not in used:
+            matches[name] = _matched_skill(name, name, skill, "phrase", similarity)
+            used.add(skill.name)
+    return matches
 
 
 def _matched_skill(
@@ -220,12 +233,27 @@ def _spellings(name: str) -> list[str]:
     return [name]
 
 
-def _skills_component(rubric: JobRubric, missing_must: int, missing_nice: int) -> float:
-    must, nice = len(rubric.must_have_skills), len(rubric.nice_to_have_skills)
+def _skills_component(rubric: JobRubric, matches: Mapping[str, MatchedSkill]) -> float:
+    def credit(name: str) -> float:
+        if name not in matches:
+            return 0.0
+        return CONFIG.similar_credit if matches[name].similar_to else 1.0
+
+    must, nice = rubric.must_have_skills, rubric.nice_to_have_skills
     if not must + nice:
         return 1.0
-    matched = CONFIG.must_have_weight * (must - missing_must) + nice - missing_nice
-    return matched / (CONFIG.must_have_weight * must + nice)
+    earned = CONFIG.must_have_weight * sum(map(credit, must)) + sum(map(credit, nice))
+    return earned / (CONFIG.must_have_weight * len(must) + len(nice))
+
+
+def _must_have_multiplier(rubric: JobRubric, matches: Mapping[str, MatchedSkill]) -> float:
+    multiplier = 1.0
+    for name in rubric.must_have_skills:
+        if name not in matches:
+            multiplier *= CONFIG.missing_must_have_factor
+        elif matches[name].similar_to:
+            multiplier *= CONFIG.similar_must_have_factor
+    return multiplier
 
 
 def years_of_experience(profile: CandidateProfile, internships_count: bool) -> float:

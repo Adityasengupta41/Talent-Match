@@ -121,6 +121,11 @@ class MatchedSkill(BaseModel):
     quote: str
     section: Section
 
+    @property
+    def similar_to(self) -> str | None:
+        """The candidate's skill if it only resembles the job's. Always shown as "similar to X"."""
+        return self.matched_to if self.method == "phrase" else None
+
 
 class ComponentScores(BaseModel):
     """Each from 0 to 1, before the weights."""
