@@ -66,6 +66,8 @@ class FakeAuth:
 
 
 class FakeSupabase:
+    current: "FakeSupabase"  # the one that app tests hand to newly built clients
+
     def __init__(self, role: str = "candidate", full_name: str = "Asha Rao") -> None:
         self.auth = FakeAuth()
         self.queries: list[dict[str, Any]] = []

@@ -1,0 +1,10 @@
+[theme]
+base = "dark"
+primaryColor = "#6d8bff"
+backgroundColor = "#0f1218"
+secondaryBackgroundColor = "#1a1f29"
+textColor = "#e8ebf2"
+
+[client]
+# Visitors never see a stack trace. The full error still goes to the terminal.
+showErrorDetails = "none"
