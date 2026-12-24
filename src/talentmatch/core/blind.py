@@ -1,0 +1,158 @@
+"""Hides who a candidate is, for jobs that are screened blind.
+
+Scores never used identity, so hiding it changes none of them. This is a screening aid and not a
+security boundary: it covers what the recruiter is shown and what the model is told. The full
+profile stays in the database, where a determined recruiter could still read it.
+"""
+
+import hashlib
+import re
+
+from talentmatch.core.models import CandidateProfile, Evidence, PersonalInfo, Skill
+from talentmatch.core.scoring import is_list_quote
+
+HIDDEN = "[hidden]"
+MIN_NAME_PART = 3
+MIN_PHONE_DIGITS = 5
+NATIONAL_DIGITS = 10
+PHONE_GAP = r"[\s().\-\u2010-\u2015]*"
+INSTITUTION = re.compile(
+    r"\b(?:college|university|institute|school|academy|polytechnic)\b", re.IGNORECASE
+)
+
+# What is_list_quote() counts: words, and the marks between list items. Hiding keeps them all.
+_WORD_OF_A_LIST = re.compile(r"[^\s,;|·•:]+")
+_NEIGHBOURS = re.compile(rf"{re.escape(HIDDEN)}(?:[\s,;:]*{re.escape(HIDDEN)})+")
+
+PRONOUNS = {
+    "he": "they",
+    "she": "they",
+    "him": "them",
+    "hers": "theirs",
+    "himself": "themselves",
+    "herself": "themselves",
+}
+_PRONOUN = re.compile(r"(?<!\w)(he|she|him|himself|herself|hers|her|his)(?!\w)", re.IGNORECASE)
+# "her" and "his" stand before the thing they own, unless one of these words comes next.
+_OWNED = re.compile(
+    r"\s+(?!(?:a|an|the|to|for|and|or|but|in|on|at|as|by|of|with|from|when|while|after|before"
+    r"|because|if|is|was|who|that|this)\b)\w",
+    re.IGNORECASE,
+)
+
+
+def redact_profile(profile: CandidateProfile) -> CandidateProfile:
+    """Return a copy without identity that scores exactly the same.
+
+    Skill names stay as they are, because scoring compares them.
+    """
+    personal = profile.personal
+    skills = [
+        Skill(
+            name=skill.name,
+            learning=skill.learning,
+            evidence=[
+                Evidence(quote=_scrub_quote(item.quote, personal), section=item.section)
+                for item in skill.evidence
+            ],
+        )
+        for skill in profile.skills
+    ]
+    nobody = PersonalInfo(name=None, email=None, phone=None, links=[], location=None, colleges=[])
+    return profile.model_copy(
+        deep=True,
+        update={
+            "personal": nobody,
+            "skills": skills,
+            "titles": [scrub(title, personal) for title in profile.titles],
+            "summary": scrub(profile.summary, personal),
+        },
+    )
+
+
+def scrub(text: str, personal: PersonalInfo) -> str:
+    """Replace the person's name, contact details, links and colleges, and gendered pronouns."""
+    return _NEIGHBOURS.sub(HIDDEN, _hide(text, personal))
+
+
+def pseudonym(match_id: str) -> str:
+    """Name a candidate after the match, so the name stays the same when scores move."""
+    code = hashlib.sha256(match_id.encode()).hexdigest()[:8].upper()
+    return f"Candidate {code[:4]}-{code[4:]}"
+
+
+def _scrub_quote(quote: str, personal: PersonalInfo) -> str:
+    """Scrub a quote without turning a sentence into a list, which would change the score."""
+    short = scrub(quote, personal)
+    return short if is_list_quote(short) == is_list_quote(quote) else _hide(quote, personal)
+
+
+def _hide(text: str, personal: PersonalInfo) -> str:
+    """Hide word by word, so that the text keeps its number of words and its commas."""
+    patterns = _identity_patterns(personal)
+    if patterns:
+        # One pass, longest things first: a name inside an email must not break the email up.
+        identity = re.compile(rf"(?<!\w)(?:{'|'.join(patterns)})(?!\w)", re.IGNORECASE)
+        text = identity.sub(lambda match: _WORD_OF_A_LIST.sub(HIDDEN, match[0]), text)
+    return _PRONOUN.sub(_neutral, text)
+
+
+def _identity_patterns(personal: PersonalInfo) -> list[str]:
+    patterns = [_phrase(personal.email)] if personal.email else []
+    patterns += [_link(link) for link in personal.links if re.search(r"[./@]", link)]
+    patterns += _phones(personal.phone or "")
+    colleges = {form for college in personal.colleges for form in _college_forms(college)}
+    patterns += [_phrase(college) for college in sorted(colleges, key=len, reverse=True)]
+    name = personal.name or ""
+    parts = [part for part in re.split(r"[\s.,\-]+", name) if len(part) >= MIN_NAME_PART]
+    patterns += [_phrase(item) for item in (name, *sorted(parts, key=len, reverse=True))]
+    return [pattern for pattern in patterns if pattern]
+
+
+def _phrase(text: str) -> str:
+    """Match the words of a text, whatever the spaces between them."""
+    return r"\s+".join(map(re.escape, text.split()))
+
+
+def _link(link: str) -> str:
+    """Match a link with or without https and www, and any page below it."""
+    core = re.sub(r"^(?:https?://)?(?:www\.)?", "", link.strip(), flags=re.IGNORECASE).rstrip("/")
+    return rf"(?:https?://)?(?:www\.)?{_phrase(core)}(?:/[^\s,;)]*)?" if core else ""
+
+
+def _phones(phones: str) -> list[str]:
+    """Match each number however it is spaced, with or without the country code or a 0."""
+    patterns = []
+    for phone in re.split(r"[/,;|]", phones):
+        digits = re.sub(r"\D", "", phone)
+        if len(digits) < MIN_PHONE_DIGITS:
+            continue
+        code, number = digits[:-NATIONAL_DIGITS], digits[-NATIONAL_DIGITS:]
+        prefix = rf"(?:\+?\(?(?:{code or '91'}|91|0)\)?{PHONE_GAP}){{0,2}}"
+        # The prefix may begin with "+" or "(", which are not part of a word.
+        patterns.append(rf"\(?{prefix}{PHONE_GAP.join(number)}")
+    return patterns
+
+
+def _college_forms(college: str) -> list[str]:
+    """Return "Hill College (HC), Pune" as written, and also "Hill College" and "HC"."""
+    short_forms = re.findall(r"\(([^()]+)\)", college)
+    full = " ".join(re.sub(r"\([^()]*\)", " ", college).split())
+    parts = [part.strip() for part in full.split(",")]
+    institutions = [part for part in parts if INSTITUTION.search(part)]
+    forms = [college.strip(), full, *short_forms, *institutions]
+    return [form for form in forms if re.search(r"\w{2}", form)]
+
+
+def _neutral(match: re.Match[str]) -> str:
+    word = match[0]
+    is_owner = _OWNED.match(match.string, match.end()) is not None
+    if word.lower() == "her":
+        neutral = "their" if is_owner else "them"
+    elif word.lower() == "his":
+        neutral = "their" if is_owner else "theirs"
+    else:
+        neutral = PRONOUNS[word.lower()]
+    if word.isupper():
+        return neutral.upper()
+    return neutral.capitalize() if word[0].isupper() else neutral
