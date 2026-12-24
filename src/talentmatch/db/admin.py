@@ -6,6 +6,7 @@ Pages under `app/` must never import this module.
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from typing import Any
 
@@ -54,6 +55,7 @@ class StoredMatch:
     inputs_hash: str | None
     verdict: str | None
     tip: str | None
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -193,11 +195,17 @@ class AdminRepo:
     def _matches(self, column: str, value: str) -> list[StoredMatch]:
         rows = _run(
             self._client.table("matches")
-            .select("resume_id, job_id, score, verdict, tip, inputs_hash:breakdown->>inputs_hash")
+            .select(
+                "resume_id, job_id, score, verdict, tip, updated_at, "
+                "inputs_hash:breakdown->>inputs_hash"
+            )
             .eq(column, value)
             .execute
         ).data
-        return [StoredMatch(**row) for row in rows]
+        return [
+            StoredMatch(**row | {"updated_at": datetime.fromisoformat(row["updated_at"])})
+            for row in rows
+        ]
 
 
 @lru_cache

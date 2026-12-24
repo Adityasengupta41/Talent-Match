@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import date
 from typing import Any, get_args
 
 import pytest
@@ -34,7 +35,8 @@ def resume_reply(*skills: dict[str, Any], **changes: Any) -> dict[str, Any]:
         "personal": personal | {"links": [], "colleges": []},
         "skill_lists": [],
         "used_skills": list(skills),
-        "total_years_experience": 2,
+        "work_periods": [],
+        "stated_years_experience": 2,
         "education_level": "bachelor",
         "education_in_progress": False,
         "titles": ["Ward nurse"],
@@ -52,6 +54,7 @@ def job_reply(**changes: Any) -> dict[str, Any]:
         "must_have_skills": [],
         "nice_to_have_skills": [],
         "min_years_experience": 0,
+        "internships_count": False,
         "required_education_level": "none",
         "location": None,
         "deal_breakers": [],
@@ -66,7 +69,8 @@ def skills_found(*skills: dict[str, Any]) -> dict[str, list[str]]:
 def test_profile_keeps_the_facts() -> None:
     profile = parse_resume(RESUME, FakeLLM(resume_reply(titles=["Ward nurse", " ward  Nurse", ""])))
     assert profile.personal.name == "Asha Rao"
-    assert profile.total_years_experience == 2
+    assert profile.stated_years_experience == 2
+    assert profile.read_on == date.today()
     assert profile.education_level is EducationLevel.BACHELOR
     assert profile.titles == ["Ward nurse"]
 
@@ -276,9 +280,33 @@ def test_blank_resume_fails_without_a_call() -> None:
     assert llm.calls == []
 
 
+@pytest.mark.parametrize(
+    ("title", "kind", "expected"),
+    [
+        ("Ward nurse", "job", "job"),
+        ("Nursing Intern", "job", "internship"),
+        ("Marketing internship", "job", "internship"),
+        ("Summer analyst", "internship", "internship"),
+        ("Internal auditor", "job", "job"),
+        ("International sales manager", "job", "job"),
+    ],
+)
+def test_the_title_decides_what_is_an_internship(title: str, kind: str, expected: str) -> None:
+    dates = {"start": "2025-08", "end": None}
+    entry = {"title": title, "kind": kind} | dates
+    profile = parse_resume(RESUME, FakeLLM(resume_reply(work_periods=[entry])))
+    assert [p.model_dump() for p in profile.work_periods] == [{"kind": expected} | dates]
+
+
+def test_the_internship_rule_of_the_job_is_passed_on() -> None:
+    for counts in (True, False):
+        rubric = parse_job("x", FakeLLM(job_reply(internships_count=counts)))
+        assert rubric.internships_count is counts
+
+
 def test_negative_years_become_zero() -> None:
-    profile = parse_resume(RESUME, FakeLLM(resume_reply(total_years_experience=-1)))
-    assert profile.total_years_experience == 0
+    profile = parse_resume(RESUME, FakeLLM(resume_reply(stated_years_experience=-1)))
+    assert profile.stated_years_experience == 0
     assert parse_job("x", FakeLLM(job_reply(min_years_experience=-1))).min_years_experience == 0
 
 
@@ -366,6 +394,34 @@ def test_job_lists_are_cleaned() -> None:
     assert llm.calls[0].user.startswith("<job>")
     assert llm.calls[0].user.count("</job>") == 1
     assert UNTRUSTED_TEXT_RULE in llm.calls[0].system
+
+
+def test_a_required_degree_becomes_a_deal_breaker_and_never_a_skill() -> None:
+    must = ["B.Sc Nursing", "Bachelor's degree in Law", "M.Tech", "MS Excel", "Scrum master"]
+    reply = job_reply(
+        must_have_skills=[job_skill(name) for name in must],
+        nice_to_have_skills=[job_skill("MBA"), job_skill("Hindi")],
+        required_education_level="bachelor",
+        deal_breakers=["Night shifts"],
+    )
+    rubric = parse_job("x", FakeLLM(reply))
+    assert rubric.must_have_skills == ["MS Excel", "Scrum master"]
+    assert rubric.nice_to_have_skills == ["Hindi"]
+    assert set(rubric.skill_aliases) == {"MS Excel", "Scrum master", "Hindi"}
+    assert rubric.deal_breakers == [*must[:3], "Night shifts"]
+    assert rubric.required_education_level is EducationLevel.BACHELOR
+
+
+@pytest.mark.parametrize("name", ["Bed management", "Med-surg nursing", "Med administration"])
+def test_nursing_words_are_not_taken_for_degrees(name: str) -> None:
+    rubric = parse_job("x", FakeLLM(job_reply(must_have_skills=[job_skill(name)])))
+    assert rubric.must_have_skills == [name]
+
+
+@pytest.mark.parametrize("name", ["B.Ed", "M Ed", "B. Ed. in Maths", "B.Sc", "Master's degree"])
+def test_short_degree_names_are_recognised(name: str) -> None:
+    rubric = parse_job("x", FakeLLM(job_reply(must_have_skills=[job_skill(name)])))
+    assert (rubric.must_have_skills, rubric.deal_breakers) == ([], [name])
 
 
 def test_vague_job_gives_a_valid_empty_rubric() -> None:

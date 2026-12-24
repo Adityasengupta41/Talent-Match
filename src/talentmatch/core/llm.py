@@ -39,8 +39,9 @@ TAG_START = re.compile(r"<(?=\s*/?\s*(?:resume|job)\b)", re.IGNORECASE)
 
 MAX_VERDICT_CHARACTERS = 500
 MAX_TIP_CHARACTERS = 140
-# These keep the longest batch at about 3,500 tokens, so that it fits the limit with its reply.
+# These keep the longest batch at about 4,000 tokens, so that it fits the limit with its reply.
 MAX_NAMES = 10
+MAX_QUOTES = 5
 MAX_NAME_CHARACTERS = 50
 MAX_QUOTE_CHARACTERS = 120
 MAX_SUMMARY_CHARACTERS = 300
@@ -63,6 +64,8 @@ sentences, 60 words at most.
 - Let the tone follow the label. Apply: a strong fit. Stretch: a partial fit. Skip: a weak fit.
 - Use only the facts given. "Missing" means the CV does not show the skill, not that the person
   lacks it. "Still learning" never counts as having it.
+- Never call a skill missing if a "Has these" line lists it, or the reverse. Say that all or none of
+  the nice-to-haves are there only if the counts say so.
 - If the degree is still being studied, say so. Never call it finished.
 - Nobody has checked the deal-breakers. If you mention one, say it needs checking.
 - Do not state a score. Say "the candidate" or "they", never he or she."""
@@ -277,6 +280,8 @@ def verdict_template(rubric: JobRubric, result: MatchResult) -> str:
 
 def tip_template(rubric: JobRubric, result: MatchResult) -> str:
     """Point at the first missing skill, without a model. At most MAX_TIP_CHARACTERS long."""
+    if result.job_lists_no_skills:
+        return "This job lists no skills to compare with your CV. Read its description first."
     must, nice = result.missing_must_have, result.missing_nice_to_have
     if must and must[0] in result.learning_overlap:
         return f"Show {_short(must[0])}, which you are learning, in a project: it is a must-have."
@@ -322,15 +327,27 @@ def _checked(text: str | None, result: MatchResult, max_characters: int) -> str 
 def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
     parts = result.components
     matched = result.matched_skills
+    must = [match for match in matched if match.skill in rubric.must_have_skills]
+    nice = [match for match in matched if match.skill not in rubric.must_have_skills]
     # The lines outside the tags hold only what code worked out, never a word from a document.
     facts = [
         f"Score: {_points(result)} of 100. Label: {result.label}.",
         f"How much of what the job asks for is met: skills {parts.skills:.0%}, experience "
         f"{parts.experience:.0%} of {_years(rubric)}, education {parts.education:.0%}.",
         f"Degree still being studied: {'yes' if result.education_in_progress else 'no'}.",
-        f"Matched {len(matched)} of {len(rubric.must_have_skills + rubric.nice_to_have_skills)} "
-        "skills, must-haves first:",
-        wrap_untrusted("resume", "\n".join(map(_proof, matched[:MAX_NAMES])) or "none"),
+        f"Must-haves matched: {len(must)} of {len(rubric.must_have_skills)}. "
+        f"Nice-to-haves matched: {len(nice)} of {len(rubric.nice_to_have_skills)}.",
+        wrap_untrusted(
+            "resume",
+            "\n".join(
+                [
+                    f"Has these must-haves: {_names([match.skill for match in must])}",
+                    f"Has these nice-to-haves: {_names([match.skill for match in nice])}",
+                    "Quotes that prove them:",
+                    *map(_proof, matched[:MAX_QUOTES]),
+                ]
+            ),
+        ),
         wrap_untrusted("job", "\n".join(_gap_facts(result))),
     ]
     return "\n".join(facts)

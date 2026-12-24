@@ -4,12 +4,20 @@ Ids are taken on trust here: callers check first that the user may act on them.
 """
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from talentmatch.core.embeddings import Embedder, profile_text
 from talentmatch.core.extract import CorruptFile, extract_text
-from talentmatch.core.llm import LLM, JobMatch, tip_template, write_tips, write_verdicts
+from talentmatch.core.llm import (
+    LLM,
+    JobMatch,
+    tip_template,
+    verdict_template,
+    write_tips,
+    write_verdicts,
+)
 from talentmatch.core.models import MatchResult
 from talentmatch.core.parsing import parse_resume
 from talentmatch.core.scoring import inputs_hash, score
@@ -25,6 +33,12 @@ from talentmatch.db.client import DataError
 
 TOP_VERDICTS = 5
 TOP_TIPS = 10
+# While Groq is down, a page must not wait for it on every visit.
+RETRY_TEMPLATES_AFTER = timedelta(minutes=15)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 @dataclass
@@ -39,10 +53,17 @@ class _Pair:
 
 
 class Pipeline:
-    def __init__(self, repo: AdminRepo, llm: LLM, embedder: Embedder) -> None:
+    def __init__(
+        self,
+        repo: AdminRepo,
+        llm: LLM,
+        embedder: Embedder,
+        now: Callable[[], datetime] = _now,
+    ) -> None:
         self._repo = repo
         self._llm = llm
         self._embedder = embedder
+        self._now = now
 
     def process_resume(self, resume_id: str) -> None:
         """Read an uploaded file and store its profile.
@@ -71,10 +92,10 @@ class Pipeline:
         if resume is None:
             return
         stored = {match.job_id: match for match in self._repo.resume_matches(resume_id)}
-        jobs = self._repo.open_jobs()
-        pairs = _best_first(self._pair(resume, job, stored.get(job.id)) for job in jobs)
-        old_top = _top_job_ids(stored, jobs)
-        new_tips = [p for p in pairs[:TOP_TIPS] if p.stored is None or p.job.id not in old_top]
+        pairs = _best_first(
+            self._pair(resume, job, stored.get(job.id)) for job in self._repo.open_jobs()
+        )
+        new_tips = [pair for pair in pairs[:TOP_TIPS] if self._needs_tip(pair)]
         items = {p.job.id: JobMatch(p.job.rubric, self._result(p)) for p in new_tips}
         self._save(pairs, tips=write_tips(resume.profile, items, self._llm))
 
@@ -102,9 +123,30 @@ class Pipeline:
 
     def _refresh_job(self, job: ScorableJob, pairs: list[_Pair]) -> None:
         # A verdict describes one candidate, so it stays true until that candidate's inputs change.
-        new = [p for p in pairs[:TOP_VERDICTS] if p.stored is None or not p.stored.verdict]
+        new = [pair for pair in pairs[:TOP_VERDICTS] if self._needs_verdict(pair)]
         items = {pair.resume.id: self._result(pair) for pair in new}
         self._save(pairs, verdicts=write_verdicts(job.rubric, items, self._llm))
+
+    def _needs_tip(self, pair: _Pair) -> bool:
+        """A stored template stands for a failed call, or for a job that was not in the top yet."""
+        if pair.stored is None or not pair.stored.tip:
+            return True
+        if not self._may_retry(pair.stored):
+            return False
+        result = self._result(pair)
+        has_gap = bool(result.missing_must_have or result.missing_nice_to_have)
+        # Without a gap the model is never asked, so the template is the final text.
+        return has_gap and pair.stored.tip == tip_template(pair.job.rubric, result)
+
+    def _needs_verdict(self, pair: _Pair) -> bool:
+        if pair.stored is None or not pair.stored.verdict:
+            return True
+        return self._may_retry(pair.stored) and pair.stored.verdict == verdict_template(
+            pair.job.rubric, self._result(pair)
+        )
+
+    def _may_retry(self, stored: StoredMatch) -> bool:
+        return self._now() - stored.updated_at >= RETRY_TEMPLATES_AFTER
 
     def _pair(self, resume: ParsedResume, job: ScorableJob, stored: StoredMatch | None) -> _Pair:
         current = inputs_hash(resume.profile, job.rubric, job.weights)
@@ -126,7 +168,11 @@ class Pipeline:
         verdicts: Mapping[str, str] | None = None,
         tips: Mapping[str, str] | None = None,
     ) -> None:
-        """Write new results and new texts. Pairs with neither are left alone."""
+        """Write new results and new texts. Pairs with neither are left alone.
+
+        A text that is a template once more is written too: that moves `updated_at`, which is what
+        spaces out the retries.
+        """
         rows = []
         for pair in pairs:
             verdict = (verdicts or {}).get(pair.resume.id)
@@ -156,10 +202,3 @@ def _check_folder(file: ResumeFile) -> None:
 def _best_first(pairs: Iterable[_Pair]) -> list[_Pair]:
     """Equal scores keep a fixed order, so the same candidates get the verdicts every time."""
     return sorted(pairs, key=lambda pair: (-pair.score, pair.resume.id, pair.job.id))
-
-
-def _top_job_ids(stored: Mapping[str, StoredMatch], jobs: Iterable[ScorableJob]) -> set[str]:
-    """The jobs that were in the candidate's top before now, closed ones left out."""
-    matches = [stored[job.id] for job in jobs if job.id in stored]
-    matches.sort(key=lambda match: (-match.score, match.job_id))
-    return {match.job_id for match in matches[:TOP_TIPS]}

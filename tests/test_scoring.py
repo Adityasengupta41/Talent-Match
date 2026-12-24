@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Any
 
 import pytest
@@ -14,8 +15,16 @@ from talentmatch.core.models import (
     Section,
     Skill,
     Weights,
+    WorkPeriod,
 )
-from talentmatch.core.scoring import best_evidence, inputs_hash, is_list_quote, label_for, score
+from talentmatch.core.scoring import (
+    best_evidence,
+    inputs_hash,
+    is_list_quote,
+    label_for,
+    score,
+    years_of_experience,
+)
 
 # Cosine similarity to "ledger keeping": 0.8 for "account books", 0.6 for "simple sums".
 # Any other text raises a KeyError, so these tests also prove that single words are never embedded.
@@ -57,7 +66,9 @@ def profile(*skills: Skill, **changes: Any) -> CandidateProfile:
     values = {
         "personal": personal,
         "skills": list(skills),
-        "total_years_experience": 0,
+        "work_periods": [],
+        "stated_years_experience": 0,
+        "read_on": date(2026, 12, 24),
         "education_level": EducationLevel.NONE,
         "titles": [],
         "summary": "",
@@ -71,6 +82,7 @@ def rubric(must: list[str], nice: list[str] | None = None, **changes: Any) -> Jo
         "must_have_skills": must,
         "nice_to_have_skills": nice or [],
         "min_years_experience": 0,
+        "internships_count": False,
         "required_education_level": EducationLevel.NONE,
         "location": None,
         "deal_breakers": [],
@@ -127,6 +139,14 @@ def test_single_words_match_only_by_name(wanted: str, owned: str) -> None:
     assert how(score(profile(skill(owned)), rubric([wanted]), Weights(), EMBEDDER)) == []
 
 
+def test_a_skill_the_job_names_does_not_prove_a_similar_one() -> None:
+    owned = profile(skill("account books"))
+    job = rubric(["account books"], ["ledger keeping"])
+    result = score(owned, job, Weights(), EMBEDDER)
+    assert how(result) == [("account books", "account books", "exact", None)]
+    assert result.missing_nice_to_have == ["ledger keeping"]
+
+
 def test_generic_words_do_not_make_a_phrase() -> None:
     # The fixed model raises a KeyError if either name is embedded.
     owned = profile(skill("JavaScript development"), skill("account books"))
@@ -174,6 +194,7 @@ def test_an_alias_matches_only_by_name_never_by_similarity(wanted: str) -> None:
         ("SQL databases", "SQL"),
         ("React development", "React"),
         ("Adobe Photoshop", "Photoshop"),
+        ("MS Excel", "Excel"),
         ("Python programming language", "python"),
         ("Oracle Database", "Oracle"),
         ("Apache Spark framework", "Spark"),
@@ -280,8 +301,46 @@ def test_learning_skills_never_match_but_are_reported() -> None:
 )
 def test_experience(years: float, required: float, expected: float) -> None:
     job = rubric([], min_years_experience=required)
-    result = score(profile(total_years_experience=years), job, Weights(), EMBEDDER)
+    result = score(profile(stated_years_experience=years), job, Weights(), EMBEDDER)
     assert result.components.experience == expected
+
+
+def work(*periods: tuple[str, str, str | None], stated: float = 7) -> CandidateProfile:
+    """A profile read on 24 December 2026."""
+    dated = [WorkPeriod(kind=kind, start=start, end=end) for kind, start, end in periods]
+    return profile(work_periods=dated, stated_years_experience=stated)
+
+
+@pytest.mark.parametrize(
+    ("periods", "months"),
+    [
+        ([("2024-01", None), ("2023-02", "2023-12")], 47),
+        ([("2023-01", "2023-12"), ("2023-07", "2024-06")], 18),  # overlaps count once
+        ([("2023-05", "2023-05")], 1),
+        ([("2018", "2020")], 24),
+        ([("2021", "2021")], 1),
+        ([("2026-01", "2030-12")], 12),  # nothing after the reading day counts
+        ([("2025-05", "2025-07"), ("soon", None), ("2025-13", None)], 3),
+        ([], 84),  # no dates: what the resume claims
+        ([("a while ago", "2020-01")], 84),
+    ],
+)
+def test_code_adds_up_the_dates(periods: list[tuple[str, str | None]], months: int) -> None:
+    person = work(*[("job", start, end) for start, end in periods])
+    assert years_of_experience(person, internships_count=False) == pytest.approx(months / 12)
+
+
+def test_internships_count_in_full_only_if_the_job_says_so() -> None:
+    intern = work(("internship", "2025-01", "2025-12"))
+    for counts, expected in ((True, 1), (False, 0.5)):
+        job = rubric([], min_years_experience=1, internships_count=counts)
+        assert score(intern, job, Weights(), EMBEDDER).components.experience == expected
+
+
+def test_a_month_that_is_both_job_and_internship_counts_once_as_a_job() -> None:
+    both = work(("job", "2025-01", "2025-12"), ("internship", "2025-07", "2026-06"))
+    assert years_of_experience(both, internships_count=True) == 1.5
+    assert years_of_experience(both, internships_count=False) == 1.25
 
 
 @pytest.mark.parametrize(

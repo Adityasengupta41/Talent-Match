@@ -20,6 +20,7 @@ from talentmatch.core.models import (
     PersonalInfo,
     Section,
     Skill,
+    WorkPeriod,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,15 @@ MAX_TEXT_CHARACTERS = 9_000
 ELLIPSIS = re.compile(r"\.{3,}|…")
 MAX_GAP_CHARACTERS = 300
 MAX_ALIASES = 6
+# The model sometimes lists a degree as a skill, whatever the prompt says.
+DEGREE = re.compile(
+    r"\b(?:bachelor|master)(?:['’]?s)?\s+(?:degree|of|in)\b"
+    r"|\b[bm]\.?\s?(?:sc|tech|com|pharm|phil)\b"
+    r"|\b[bm](?:\.\s?|\s)ed\b"  # needs the dot or space: "bed" and "med" are nursing words
+    r"|\b(?:ph\.?\s?d|mba|mbbs|bba|bca|mca)\b",
+    re.IGNORECASE,
+)
+INTERN = re.compile(r"\bintern(?:ship)?\b", re.IGNORECASE)
 
 EducationName = Literal["none", "high_school", "diploma", "bachelor", "master", "phd"]
 
@@ -46,6 +56,8 @@ Today is {today}.
   line: the whole list, with its heading if it has one, copied character for character, once.
   items: every comma-separated item in it, in the resume's own wording. Skip no item, never merge
   items, and never replace them with a group name. At most 60 items over all lists.
+  A certificate, licence or registration on a line of its own is also a list: line is that line,
+  and its one item is the name as written, without the year.
 - used_skills: up to 15 skills that the work experience or project text shows in use: tools,
   methods, languages, licences and professional abilities. If a list has the skill, use the same
   name as there. Otherwise use a short common name.
@@ -59,8 +71,12 @@ Today is {today}.
   certifications: a certificate or licence. summary: the opening profile. other: anything else.
 - learning: true if the resume shows the list or skill only as something being learned now, for
   example under "Currently learning" or "In progress". Otherwise false.
-- total_years_experience: years of paid professional work, without counting overlaps twice.
-  Internships, studies and student projects do not count. 0 for students.
+- work_periods: the dates of every paid job and every internship, one entry each. Leave out studies,
+  volunteering, student projects and work without dates.
+  title: the job title as written. kind: internship for an internship, paid or not, otherwise job.
+  start and end: YYYY-MM, or YYYY if the resume gives no month. end is null if it still goes on.
+- stated_years_experience: the years of work experience the resume itself claims in words, or 0 if
+  it claims none. Never add up dates.
 - education_level: the highest level finished or being studied now.
 - education_in_progress: true if that level is not finished yet, for example when its end date is
   after today or it says "present" or "expected". Otherwise false.
@@ -89,6 +105,7 @@ JOB_PROMPT = """You extract the requirements from a job description. The job can
   abbreviations. Whoever has the alias must have the skill. Never give a broader field, a merely
   related skill, or a broad word such as programming, software or management.
 - min_years_experience: the lowest number of years asked for, or 0 if none is stated.
+- internships_count: true only if the text says that internships count as experience.
 - required_education_level: the lowest level the text accepts, or none if none is stated.
 - location: where the job is, or null if not stated.
 - deal_breakers: conditions that rule a candidate out, such as a licence, work permit or shift
@@ -101,6 +118,7 @@ EMPTY_RUBRIC = JobRubric(
     must_have_skills=[],
     nice_to_have_skills=[],
     min_years_experience=0,
+    internships_count=False,
     required_education_level=EducationLevel.NONE,
     location=None,
     deal_breakers=[],
@@ -118,11 +136,19 @@ class SkillList(BaseModel):
     items: list[str]
 
 
+class WorkEntry(BaseModel):
+    title: str
+    kind: Literal["job", "internship"]
+    start: str
+    end: str | None
+
+
 class ResumeReply(BaseModel):
     personal: PersonalInfo
     skill_lists: list[SkillList]  # each line once: a copy per item would overrun the reply limit
     used_skills: list[Skill]
-    total_years_experience: float
+    work_periods: list[WorkEntry]
+    stated_years_experience: float
     education_level: EducationName
     education_in_progress: bool
     titles: list[str]
@@ -140,6 +166,7 @@ class JobReply(BaseModel):
     must_have_skills: list[JobSkill]
     nice_to_have_skills: list[JobSkill]
     min_years_experience: float
+    internships_count: bool
     required_education_level: EducationName
     location: str | None
     deal_breakers: list[str]
@@ -149,7 +176,8 @@ def parse_resume(text: str, llm: LLM) -> CandidateProfile:
     """Turn resume text into a profile whose every skill is backed by the resume's own words."""
     if not text.strip():
         raise ParseFailed("This resume has no text to read.")
-    system = RESUME_PROMPT.format(untrusted_text_rule=UNTRUSTED_TEXT_RULE, today=date.today())
+    today = date.today()
+    system = RESUME_PROMPT.format(untrusted_text_rule=UNTRUSTED_TEXT_RULE, today=today)
     user = wrap_untrusted("resume", text[:MAX_TEXT_CHARACTERS])
     try:
         reply = llm.complete_json(system, user, ResumeReply)
@@ -162,7 +190,9 @@ def parse_resume(text: str, llm: LLM) -> CandidateProfile:
     return CandidateProfile(
         personal=reply.personal,
         skills=_proven_skills(skills, resume_line),
-        total_years_experience=max(0.0, reply.total_years_experience),
+        work_periods=[_work_period(entry) for entry in reply.work_periods],
+        stated_years_experience=max(0.0, reply.stated_years_experience),
+        read_on=today,
         education_level=_education_level(reply.education_level),
         education_in_progress=reply.education_in_progress,
         titles=_unique(reply.titles),
@@ -182,22 +212,26 @@ def parse_job(text: str, llm: LLM) -> JobRubric:
         raise ParseFailed(
             "The job description could not be read right now. Please try again in a few minutes."
         ) from error
-    must_have = _unique(skill.name for skill in reply.must_have_skills)
+    required = _unique(skill.name for skill in reply.must_have_skills)
+    must_have = [name for name in required if not DEGREE.search(name)]
     must_have_keys = {name.casefold() for name in must_have}
     nice_to_have = [
         name
         for name in _unique(skill.name for skill in reply.nice_to_have_skills)
-        if name.casefold() not in must_have_keys
+        if name.casefold() not in must_have_keys and not DEGREE.search(name)
     ]
+    # No CV lists its degree as a skill, so the recruiter checks the subject by hand instead.
+    degrees = [name for name in required if DEGREE.search(name)]
     replies = [*reply.must_have_skills, *reply.nice_to_have_skills]
     return JobRubric(
         title=_one_line(reply.title),
         must_have_skills=must_have,
         nice_to_have_skills=nice_to_have,
         min_years_experience=max(0.0, reply.min_years_experience),
+        internships_count=reply.internships_count,
         required_education_level=_education_level(reply.required_education_level),
         location=_one_line(reply.location or "") or None,
-        deal_breakers=_unique(reply.deal_breakers),
+        deal_breakers=_unique([*degrees, *reply.deal_breakers]),
         skill_aliases={name: _aliases(name, replies) for name in must_have + nice_to_have},
     )
 
@@ -300,6 +334,12 @@ def _whole_words(piece: str) -> re.Pattern[str]:
     before = r"(?<!\w)" if re.match(r"\w", piece) else ""
     after = r"(?!\w)" if re.search(r"\w$", piece) else ""
     return re.compile(before + re.escape(piece) + after, re.IGNORECASE)
+
+
+def _work_period(entry: WorkEntry) -> WorkPeriod:
+    """The model calls a paid "Nursing Intern" a job, so the title has the last word."""
+    kind = "internship" if INTERN.search(entry.title) else entry.kind
+    return WorkPeriod(kind=kind, start=entry.start, end=entry.end)
 
 
 def _education_level(name: EducationName) -> EducationLevel:

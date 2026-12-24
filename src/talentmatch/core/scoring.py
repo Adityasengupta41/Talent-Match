@@ -21,10 +21,11 @@ from talentmatch.core.models import (
     MatchResult,
     Skill,
     Weights,
+    WorkPeriod,
 )
 
 # Raise this with every change that can alter a result. Stored matches are then scored again.
-SCORING_VERSION = "1"
+SCORING_VERSION = "2"
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class ScoringConfig:
     must_have_weight: int = 2
     missing_must_have_factor: float = 0.75
     one_level_below: float = 0.5
+    internship_share: float = 0.5  # of a month at work, unless the job counts internships in full
     apply_from: float = 75.0
     stretch_from: float = 50.0
     # A quote is a list if it has this many items and this share of its words is in short ones.
@@ -45,6 +47,7 @@ class ScoringConfig:
 
 
 CONFIG = ScoringConfig()
+YEAR_MONTH = re.compile(r"(\d{4})(?:-(\d{1,2}))?")
 SEPARATORS = re.compile(r"[\s\-\u2010-\u2015_/]+")
 GENERIC_ENDINGS = frozenset(
     [
@@ -59,7 +62,7 @@ GENERIC_ENDINGS = frozenset(
         "software",
     ]
 )
-VENDORS = frozenset(["adobe", "microsoft", "google", "amazon", "apache", "oracle"])
+VENDORS = frozenset(["adobe", "microsoft", "ms", "google", "amazon", "apache", "oracle"])
 
 
 def score(
@@ -77,7 +80,7 @@ def score(
     components = ComponentScores(
         skills=_skills_component(rubric, len(missing_must), len(missing_nice)),
         experience=_experience_component(
-            profile.total_years_experience, rubric.min_years_experience
+            years_of_experience(profile, rubric.internships_count), rubric.min_years_experience
         ),
         education=_education_component(profile.education_level, rubric.required_education_level),
     )
@@ -129,12 +132,14 @@ def _match(
     by_name: dict[str, Skill] = {}
     for spelling, skill in owned:
         by_name.setdefault(_normalise(spelling), skill)
-    phrases = [(spelling, skill) for spelling, skill in owned if _is_phrase(spelling)]
+    named = {name: _match_by_name([name, *aliases.get(name, [])], by_name) for name in wanted}
+    # A skill the job itself names is not proof of another one: B2B sales does not show SaaS sales.
+    taken = {match.matched_to for match in named.values() if match}
+    phrases = [(s, skill) for s, skill in owned if _is_phrase(s) and skill.name not in taken]
 
     matches = {}
     for name in wanted:
-        names = [name, *aliases.get(name, [])]
-        match = _match_by_name(names, by_name) or _match_by_phrase(name, phrases, embedder)
+        match = named[name] or _match_by_phrase(name, phrases, embedder)
         if match:
             matches[name] = match
     return matches
@@ -221,6 +226,38 @@ def _skills_component(rubric: JobRubric, missing_must: int, missing_nice: int) -
         return 1.0
     matched = CONFIG.must_have_weight * (must - missing_must) + nice - missing_nice
     return matched / (CONFIG.must_have_weight * must + nice)
+
+
+def years_of_experience(profile: CandidateProfile, internships_count: bool) -> float:
+    """Add up the dated work, overlaps once. Without any dates, the resume's own claim counts."""
+    last = profile.read_on.year * 12 + profile.read_on.month - 1
+    months: dict[str, set[int]] = {"job": set(), "internship": set()}
+    for period in profile.work_periods:
+        months[period.kind].update(_months(period, last))
+    jobs, internships = months["job"], months["internship"] - months["job"]
+    if not jobs | internships:
+        return profile.stated_years_experience
+    share = 1.0 if internships_count else CONFIG.internship_share
+    return (len(jobs) + share * len(internships)) / 12
+
+
+def _months(period: WorkPeriod, last: int) -> range:
+    """Number the months of a period, its last one included, up to the month `last`."""
+    start = _month_number(period.start)
+    end = last if period.end is None else _month_number(period.end)
+    if start is None or end is None:
+        return range(0)
+    if period.end is not None and "-" not in period.end:
+        # "2018 to 2020" is two years, not two years and a month. One year alone may be a month.
+        end = max(end - 1, start)
+    return range(start, min(end, last) + 1)
+
+
+def _month_number(text: str) -> int | None:
+    """Count months from year 0. A year on its own means its January."""
+    parts = YEAR_MONTH.fullmatch(text.strip())
+    month = int(parts[2] or 1) if parts else 0
+    return int(parts[1]) * 12 + month - 1 if parts and 1 <= month <= 12 else None
 
 
 def _experience_component(years: float, required: float) -> float:

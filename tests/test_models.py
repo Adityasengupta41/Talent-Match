@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 from pydantic import ValidationError
 
@@ -8,6 +10,7 @@ from talentmatch.core.models import (
     PersonalInfo,
     Skill,
     Weights,
+    WorkPeriod,
 )
 
 
@@ -52,7 +55,9 @@ def test_profile_survives_saving_and_keeps_personal_details_apart() -> None:
             name="Asha Rao", email=None, phone=None, links=[], location=None, colleges=["KIIT"]
         ),
         skills=[Skill(name="SQL", evidence=[Evidence(quote="Wrote SQL", section="projects")])],
-        total_years_experience=0,
+        work_periods=[WorkPeriod(kind="internship", start="2025-08", end=None)],
+        stated_years_experience=0,
+        read_on=date(2026, 12, 24),
         education_level=EducationLevel.BACHELOR,
         titles=[],
         summary="A student.",
@@ -69,7 +74,9 @@ def test_profiles_saved_before_the_progress_flags_still_load() -> None:
         "personal": dict.fromkeys(("name", "email", "phone", "location"))
         | {"links": [], "colleges": []},
         "skills": [],
-        "total_years_experience": 0,
+        "work_periods": [],
+        "stated_years_experience": 0,
+        "read_on": "2026-12-24",
         "education_level": 3,
         "titles": [],
         "summary": "",

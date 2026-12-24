@@ -38,6 +38,7 @@ class ReadingLLM(FakeLLM):
                 "must_have_skills": skills,
                 "nice_to_have_skills": [],
                 "min_years_experience": 0,
+                "internships_count": False,
                 "required_education_level": "none",
                 "location": None,
                 "deal_breakers": [],
@@ -51,7 +52,8 @@ class ReadingLLM(FakeLLM):
                 {"name": word, "evidence": [{"quote": word, "section": "experience"}]}
                 for word in known
             ],
-            "total_years_experience": 0,
+            "work_periods": [],
+            "stated_years_experience": 0,
             "education_level": "none",
             "education_in_progress": False,
             "titles": [],

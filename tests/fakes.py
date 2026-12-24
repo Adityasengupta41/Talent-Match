@@ -2,6 +2,7 @@
 
 import copy
 from collections.abc import Callable
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -142,6 +143,7 @@ class MemoryQuery:
                     self._rows.append(old)
                 # As in PostgREST: a key that only some rows have becomes null in the others.
                 old.update({column: new.get(column) for column in columns})
+                old["updated_at"] = self._client.now.isoformat()  # a trigger, in the real database
 
         self._write = write
         self._client.writes.append((self._table, rows))
@@ -180,6 +182,7 @@ class MemorySupabase:
         self.writes: list[tuple[str, list[dict[str, Any]]]] = []
         self.downloads: list[str] = []
         self.error: Exception | None = None
+        self.now = datetime(2026, 12, 24, tzinfo=UTC)
         self.storage = SimpleNamespace(from_=lambda bucket: self)
 
     def table(self, name: str) -> MemoryQuery:

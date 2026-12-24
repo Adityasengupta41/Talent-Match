@@ -52,6 +52,8 @@ Already created and tested. **Do not change it from code.** If something here bl
 | created_at | timestamptz | |
 
 - Check: `candidate_id` or `job_id` must be set.
+- Check `resumes_file_in_own_folder`: the first folder of `file_path` must equal `uploaded_by`, so a row can never point at another user's file. (The pipeline should still verify the folder and recompute the hash from the downloaded bytes.)
+- INSERT forces `uploaded_by` to be the signed-in user (RLS), and storage uploads are allowed only into the user's own folder.
 - INSERT (only the columns `candidate_id, uploaded_by, job_id, file_path, file_hash`):
   - candidate: `candidate_id = self`, `job_id` null
   - recruiter: `candidate_id` null, `job_id` = one of their jobs

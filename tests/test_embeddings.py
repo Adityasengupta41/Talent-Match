@@ -1,5 +1,6 @@
 import threading
 import time
+from datetime import date
 
 import numpy as np
 import pytest
@@ -81,7 +82,9 @@ def test_texts_to_embed_leave_out_personal_details() -> None:
             name="Asha Rao", email=None, phone=None, links=[], location="Pune", colleges=["KIIT"]
         ),
         skills=[Skill(name="Triage", evidence=[Evidence(quote="Triage", section="skills")])],
-        total_years_experience=2,
+        work_periods=[],
+        stated_years_experience=2,
+        read_on=date(2026, 12, 24),
         education_level=EducationLevel.BACHELOR,
         titles=["Ward nurse"],
         summary="A nurse.",
@@ -92,6 +95,7 @@ def test_texts_to_embed_leave_out_personal_details() -> None:
         must_have_skills=["Triage"],
         nice_to_have_skills=["Hindi"],
         min_years_experience=0,
+        internships_count=False,
         required_education_level=EducationLevel.NONE,
         location=None,
         deal_breakers=["Night shifts"],

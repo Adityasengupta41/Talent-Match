@@ -1,6 +1,7 @@
 """The pipeline with the real repository code, over an in-memory Supabase."""
 
 import hashlib
+from datetime import date, timedelta
 from typing import Any
 
 import httpx
@@ -58,7 +59,8 @@ class BatchLLM:
                 "personal": personal | {"links": [], "colleges": []},
                 "skill_lists": [],
                 "used_skills": [skill],
-                "total_years_experience": 2,
+                "work_periods": [],
+                "stated_years_experience": 2,
                 "education_level": "bachelor",
                 "education_in_progress": False,
                 "titles": [],
@@ -71,7 +73,9 @@ class World:
     def __init__(self) -> None:
         self.db = MemorySupabase()
         self.llm = BatchLLM()
-        self.pipeline = Pipeline(AdminRepo(self.db), self.llm, Embedder(FlatModel))
+        self.pipeline = Pipeline(
+            AdminRepo(self.db), self.llm, Embedder(FlatModel), lambda: self.db.now
+        )
 
     def add_file(self, id_: str, data: bytes, **changes: Any) -> dict[str, Any]:
         row = {
@@ -113,6 +117,9 @@ class World:
     def matches(self) -> dict[tuple[str, str], dict[str, Any]]:
         return {(m["resume_id"], m["job_id"]): m for m in self.db.tables["matches"]}
 
+    def wait(self, minutes: float) -> None:
+        self.db.now += timedelta(minutes=minutes)
+
     def forget_calls(self) -> None:
         self.llm.schemas.clear()
         self.db.writes.clear()
@@ -127,7 +134,9 @@ def profile(*skills: str) -> dict[str, Any]:
             Skill(name=s, evidence=[Evidence(quote=f"Did {s}", section="experience")])
             for s in skills
         ],
-        total_years_experience=1,
+        work_periods=[],
+        stated_years_experience=1,
+        read_on=date(2026, 12, 24),
         education_level=EducationLevel.BACHELOR,
         titles=[],
         summary="",
@@ -140,6 +149,7 @@ def rubric(must: list[str]) -> dict[str, Any]:
         must_have_skills=must,
         nice_to_have_skills=[],
         min_years_experience=0,
+        internships_count=False,
         required_education_level=EducationLevel.NONE,
         location=None,
         deal_breakers=[],
@@ -255,6 +265,7 @@ def test_unchanged_inputs_cause_no_write_and_no_call(world: World) -> None:
     world.pipeline.score_resume("r1")
     world.pipeline.score_job("j1")
     world.forget_calls()
+    world.wait(60)
     world.pipeline.score_resume("r1")
     world.pipeline.score_job("j1")
     world.pipeline.on_application("j1", "r1")
@@ -359,6 +370,7 @@ def test_a_job_that_moves_up_gets_a_tip_and_keeps_its_verdict(world: World) -> N
     verdict = world.matches()["r1", "eleventh"]["verdict"]
     assert verdict
     jobs[0]["rubric"] = rubric(["suturing", "charting", "dialysis"])
+    world.wait(15)
     world.pipeline.score_resume("r1")
     match = world.matches()["r1", "eleventh"]
     assert match["tip"].startswith("Text")
@@ -375,6 +387,63 @@ def test_a_failed_call_stores_templates(world: World) -> None:
     match = world.matches()["r1", "j1"]
     assert match["verdict"].startswith("Partial fit (65/100): has 3 of 4 must-haves")
     assert match["tip"].startswith("Add evidence of charting, the one must-have")
+
+
+def test_templates_are_replaced_once_the_model_answers_again(world: World) -> None:
+    world.llm.error = LLMUnavailable("down")
+    world.add_job("j1")
+    world.add_resume("r1", skills=3, candidate="c1")
+    world.apply("j1", "c1")
+    world.pipeline.score_resume("r1")
+    world.llm.error = None
+    world.pipeline.score_job("j1")  # a missing verdict never waits
+    match = world.matches()["r1", "j1"]
+    assert match["verdict"].startswith("Text")
+    assert match["tip"].startswith("Add evidence of")
+    world.wait(15)
+    world.pipeline.score_resume("r1")
+    assert world.matches()["r1", "j1"]["tip"].startswith("Text")
+
+
+def test_an_outage_costs_one_try_every_fifteen_minutes(world: World) -> None:
+    world.llm.error = LLMUnavailable("down")
+    world.add_job("j1")
+    world.add_resume("r1", skills=3, job="j1")
+    tries = []
+    for run in (
+        lambda: world.pipeline.score_resume("r1"),
+        lambda: world.pipeline.score_job("j1"),
+    ):
+        world.db.tables["matches"].clear()
+        for minutes in (0, 5, 9.9, 0.1, 5, 10, 0):
+            world.wait(minutes)
+            world.forget_calls()
+            run()
+            tries.append(len(world.llm.schemas))
+    assert tries == [1, 0, 0, 1, 0, 1, 0] * 2
+
+
+def test_a_tip_comes_back_after_the_recruiter_changes_the_weights(world: World) -> None:
+    job = world.add_job("j1")
+    world.add_resume("r1", skills=3, candidate="c1")
+    world.apply("j1", "c1")
+    world.pipeline.score_resume("r1")
+    job["weights"] = {"skills": 0.6, "experience": 0.2, "education": 0.2}
+    world.pipeline.score_job("j1")
+    assert world.matches()["r1", "j1"]["tip"].startswith("Add evidence of charting")
+    world.wait(15)
+    world.pipeline.score_resume("r1")
+    assert world.matches()["r1", "j1"]["tip"].startswith("Text")
+
+
+def test_a_job_with_nothing_missing_is_not_written_again(world: World) -> None:
+    world.add_job("j1")
+    world.add_resume("r1", skills=4)
+    world.pipeline.score_resume("r1")
+    world.forget_calls()
+    world.wait(60)
+    world.pipeline.score_resume("r1")
+    assert (world.llm.schemas, world.db.writes) == ([], [])
 
 
 def test_scoring_never_sends_or_changes_the_recruiters_columns(world: World) -> None:

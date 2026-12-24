@@ -1,6 +1,7 @@
 """Data shapes shared by parsing, scoring, storage and the pages."""
 
 import math
+from datetime import date
 from enum import IntEnum
 from typing import Literal, Self
 
@@ -51,10 +52,21 @@ class EducationLevel(IntEnum):
     PHD = 5
 
 
+class WorkPeriod(BaseModel):
+    """Dates as YYYY-MM, or YYYY if the resume gives no month."""
+
+    kind: Literal["job", "internship"]
+    start: str
+    end: str | None  # None if it was still going on when the resume was read
+
+
 class CandidateProfile(BaseModel):
     personal: PersonalInfo
     skills: list[Skill]
-    total_years_experience: float  # 0 for students
+    # Scoring turns these into years, because jobs differ in how they count internships.
+    work_periods: list[WorkPeriod]
+    stated_years_experience: float  # what the resume claims in words; used if it has no dates
+    read_on: date  # work that still goes on counts up to this day, so a score never drifts
     education_level: EducationLevel
     education_in_progress: bool = False  # education_level is then the degree being studied
     titles: list[str]
@@ -66,6 +78,7 @@ class JobRubric(BaseModel):
     must_have_skills: list[str]
     nice_to_have_skills: list[str]
     min_years_experience: float
+    internships_count: bool  # the job says internships count as experience
     required_education_level: EducationLevel
     location: str | None
     deal_breakers: list[str]  # shown to the recruiter, not scored

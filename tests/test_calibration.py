@@ -1,5 +1,7 @@
 """Checks the match rules against the real model. Skip with: pytest -m "not real_model"."""
 
+from datetime import date
+
 import pytest
 from fakes import FakeLLM
 from fastembed import TextEmbedding
@@ -48,6 +50,7 @@ def matched(owned: list[str], wanted: list[str], embedder: Embedder) -> set[str]
         "must_have_skills": [known.get(name, {"name": name} | unknown) for name in wanted],
         "nice_to_have_skills": [],
         "min_years_experience": 0,
+        "internships_count": False,
         "required_education_level": "none",
         "location": None,
         "deal_breakers": [],
@@ -57,7 +60,9 @@ def matched(owned: list[str], wanted: list[str], embedder: Embedder) -> set[str]
             name=None, email=None, phone=None, links=[], location=None, colleges=[]
         ),
         skills=[Skill(name=n, evidence=[Evidence(quote=n, section="skills")]) for n in owned],
-        total_years_experience=0,
+        work_periods=[],
+        stated_years_experience=0,
+        read_on=date(2026, 12, 24),
         education_level=EducationLevel.NONE,
         titles=[],
         summary="",

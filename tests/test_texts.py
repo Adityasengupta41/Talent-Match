@@ -1,5 +1,6 @@
 """Verdicts and tips: what the model is told, and which of its texts are kept."""
 
+from datetime import date
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ RUBRIC = JobRubric(
     must_have_skills=["triage", "wound care", "Docker"],
     nice_to_have_skills=["Excel"],
     min_years_experience=2,
+    internships_count=False,
     required_education_level=EducationLevel.BACHELOR,
     location=None,
     deal_breakers=["Valid nursing licence"],
@@ -48,7 +50,9 @@ PROFILE = CandidateProfile(
         colleges=["Hill College"],
     ),
     skills=[Skill(name="triage", evidence=[]), Skill(name="Excel", evidence=[], learning=True)],
-    total_years_experience=1,
+    work_periods=[],
+    stated_years_experience=1,
+    read_on=date(2026, 12, 24),
     education_level=EducationLevel.BACHELOR,
     titles=["Junior nurse"],
     summary="A nurse with ward experience.",
@@ -155,6 +159,15 @@ def test_the_verdict_prompt_holds_the_facts_and_keeps_document_text_in_tags() ->
     assert UNTRUSTED_TEXT_RULE in llm.calls[0].system
 
 
+def test_the_verdict_prompt_tells_must_haves_and_nice_to_haves_apart() -> None:
+    match = result(matched_skills=[matched("triage"), matched("Excel")])
+    llm = FakeLLM(notes("Fine."))
+    write_verdicts(RUBRIC, {"r": match}, llm)
+    prompt = llm.calls[0].user
+    assert "Must-haves matched: 1 of 3. Nice-to-haves matched: 1 of 1." in outside_tags(prompt)
+    assert "Has these must-haves: triage\nHas these nice-to-haves: Excel\n" in prompt
+
+
 def test_the_tip_prompt_leaves_out_personal_details_and_learning_skills() -> None:
     llm = FakeLLM(notes("Fine."))
     write_tips(PROFILE, {"j": JobMatch(RUBRIC, result())}, llm)
@@ -168,14 +181,16 @@ def test_the_tip_prompt_leaves_out_personal_details_and_learning_skills() -> Non
 
 
 def test_long_lists_and_quotes_are_cut() -> None:
-    many = [f"skill {n}" for n in range(40)]
+    many = [f"skill {n} ".ljust(50, "x") for n in range(20)]
     match = result(
-        matched_skills=[matched(name, "word " * 200) for name in many], missing_must_have=many
+        matched_skills=[matched(name, "word " * 200) for name in many],
+        missing_must_have=many,
+        missing_nice_to_have=many,
     )
     llm = FakeLLM(notes(*["Fine."] * 5))
     write_verdicts(RUBRIC, {str(n): match for n in range(5)}, llm)
-    assert "and 30 more" in llm.calls[0].user
-    assert len(llm.calls[0].user) < 14_000  # about 3,500 tokens
+    assert "and 10 more" in llm.calls[0].user
+    assert len(llm.calls[0].user) < 18_000  # about 4,000 tokens
 
 
 def test_the_reply_has_no_place_for_a_score_label_or_weight() -> None:
@@ -240,6 +255,7 @@ def test_the_verdict_template_names_every_gap() -> None:
     [
         ({"missing_must_have": ["Docker", "triage"]}, "Add evidence of Docker first."),
         ({"learning_overlap": ["Docker"]}, "Show Docker, which you are learning"),
+        ({"missing_must_have": [], "job_lists_no_skills": True}, "lists no skills to compare"),
         ({"missing_must_have": [], "missing_nice_to_have": ["Excel"]}, "Evidence of Excel"),
         (
             {
