@@ -3,9 +3,12 @@
 import streamlit as st
 
 from talentmatch.db.client import AuthError, sign_in, sign_up
+from talentmatch.logs import setup_logging
 from talentmatch.ui.auth import session_user
 from talentmatch.ui.routing import PageName, home_page, resolve_page
 from talentmatch.ui.theme import apply_theme
+
+setup_logging()
 
 MIN_PASSWORD_LENGTH = 8
 ROLE_DESCRIPTIONS = {

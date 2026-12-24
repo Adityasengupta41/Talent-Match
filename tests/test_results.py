@@ -27,6 +27,7 @@ ASHA = Candidate(
             similarity=None,
             quote="Used SQL daily",
             section="experience",
+            demonstrated=True,
         )
     ],
     missing_must_have=["Excel", "Tableau"],

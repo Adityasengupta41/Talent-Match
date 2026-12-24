@@ -1,3 +1,11 @@
+[server]
+headless = true
+maxUploadSize = 5  # MB, the same limit as the storage bucket
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
 [theme]
 base = "dark"
 primaryColor = "#6d8bff"

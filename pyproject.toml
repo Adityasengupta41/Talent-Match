@@ -45,4 +45,5 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["seed"]
 markers = ["real_model: needs the downloaded embedding model"]
