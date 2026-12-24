@@ -2,9 +2,9 @@
 
 Written by `talentmatch evaluate`. Do not edit by hand: the next run replaces it.
 
-- Date: 2026-12-24
-- `SCORING_VERSION`: 4
-- `HEALTH_VERSION`: none, resume health checks are not part of this build
+- Date: 2026-12-25
+- `SCORING_VERSION`: 5
+- `HEALTH_VERSION`: 1. Health reports never change a score
 - Resumes: 18, parsed on 2026-12-24
 
 ## How the numbers are computed
@@ -23,24 +23,26 @@ Written by `talentmatch evaluate`. Do not edit by hand: the next run replaces it
 
 | Job | overlap@3 | hit@5 | NDCG@5 |
 |---|---|---|---|
-| data_scientist.txt | 3 of 3 | yes | 0.922 |
-| sales_executive.txt | 2 of 3 | yes | 0.985 |
+| data_scientist.txt | 3 of 3 | yes | 1.000 |
+| sales_executive.txt | 3 of 3 | yes | 1.000 |
 | staff_nurse.txt | 3 of 3 | yes | 1.000 |
-| **Overall** | 8 of 9 | 3 of 3 | 0.969 (mean) |
+| **Overall** | 9 of 9 | 3 of 3 | 1.000 (mean) |
+
+**Ties:** 2 of these 9 picks share their score with a resume just outside the top 3: arjun_menon.pdf (data_scientist.txt), imran_shaikh.pdf (sales_executive.txt). Equal scores are listed by file name, so with other names the overall overlap@3 could be as low as 7.
 
 Top 5 of the system, with the place in the answer key in brackets:
 
 | Job | 1 | 2 | 3 | 4 | 5 |
 |---|---|---|---|---|---|
-| data_scientist.txt | rohan_das.docx 67.50 (#2) | meera_iyer.pdf 62.50 (#1) | arjun_menon.pdf 55.00 (#3) | farah_khan.docx 52.50 | vikram_singh.pdf 37.50 |
-| sales_executive.txt | karan_mehta.docx 92.86 (#1) | sneha_patil.pdf 64.29 (#2) | nikhil_joshi.pdf 30.13 | imran_shaikh.pdf 28.63 (#3) | aditi_rao.docx 28.38 |
-| staff_nurse.txt | priya_ghosh.pdf 93.75 (#1) | ritika_sen.pdf 90.62 (#2) | sunita_mondal.docx 38.32 (#3) | geeta_tudu.pdf 26.06 | abhishek_roy.pdf 19.18 |
+| data_scientist.txt | meera_iyer.pdf 60.00 (#1) | rohan_das.docx 52.50 (#2) | arjun_menon.pdf 50.00 (#3) | farah_khan.docx 50.00 | vikram_singh.pdf 34.69 |
+| sales_executive.txt | karan_mehta.docx 85.71 (#1) | sneha_patil.pdf 62.95 (#2) | imran_shaikh.pdf 27.87 (#3) | nikhil_joshi.pdf 27.87 | aditi_rao.docx 27.37 |
+| staff_nurse.txt | priya_ghosh.pdf 85.94 (#1) | ritika_sen.pdf 84.38 (#2) | sunita_mondal.docx 34.80 (#3) | geeta_tudu.pdf 22.92 | abhishek_roy.pdf 18.67 |
 
 Picks that the system ranked outside its top 3:
 
 | Job | Pick | System rank | Score | Biggest loss | Missing must-haves |
 |---|---|---|---|---|---|
-| sales_executive.txt | imran_shaikh.pdf (#3) | 4 | 28.63 | must-have penalty (-39.2 points) | B2B sales experience, Cold calling, CRM use |
+| - | none | - | - | - | - |
 
 ## What this does and doesn't show
 

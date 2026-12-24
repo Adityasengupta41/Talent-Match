@@ -142,6 +142,20 @@ def test_the_report_holds_the_metrics_and_explains_each_miss(
     assert "not independent proof" in report
 
 
+def test_picks_that_only_win_a_tie_are_named(seed: Path) -> None:
+    report = seed / "out" / "evaluation.md"
+    run(seed)
+    assert "No pick owes its place in the top 3 to a tie." in report.read_text(encoding="utf-8")
+    # r1 now has as many skills as r2. The two share third place, and r1 has the first name.
+    save_profile(seed / "cache", seed / "resumes" / "r1.pdf", SKILLS[:2])
+    run(seed)
+    text = report.read_text(encoding="utf-8")
+    assert "| nurse.txt | 3 of 3 |" in text
+    assert "**Ties:** 1 of these 3 picks" in text
+    assert "the top 3: r1.pdf (nurse.txt)." in text
+    assert "could be as low as 2." in text
+
+
 def test_the_answer_key_is_never_changed(seed: Path) -> None:
     before = (seed / "expected.md").read_bytes()
     run(seed)

@@ -453,6 +453,31 @@ def _saved_parses(
     return rubrics, profiles
 
 
+def lucky_picks(picks: Sequence[str], ranking: Sequence[tuple[str, MatchResult]]) -> list[str]:
+    """Name the picks in the top 3 that share their score with a file just outside it.
+
+    Equal scores are listed by file name, so another name could have cost the pick its place.
+    """
+    outside = {result.score for _, result in ranking[3:]}
+    return [name for name, result in ranking[:3] if name in picks and result.score in outside]
+
+
+def _tie_note(evaluations: Sequence[JobEvaluation]) -> str:
+    lucky = [
+        f"{name} ({item.job})"
+        for item in evaluations
+        for name in lucky_picks(item.picks, item.ranking)
+    ]
+    if not lucky:
+        return "No pick owes its place in the top 3 to a tie."
+    found = sum(overlap_at_3(item.picks, item.names) for item in evaluations)
+    return (
+        f"**Ties:** {len(lucky)} of these {found} picks share their score with a resume just "
+        f"outside the top 3: {', '.join(lucky)}. Equal scores are listed by file name, so with "
+        f"other names the overall overlap@3 could be as low as {found - len(lucky)}."
+    )
+
+
 def _evaluation_tables(evaluations: Sequence[JobEvaluation], weights: Weights) -> str:
     lines = ["| Job | overlap@3 | hit@5 | NDCG@5 |", "|---|---|---|---|"]
     overlaps, hits, ndcgs = [], [], []
@@ -468,6 +493,8 @@ def _evaluation_tables(evaluations: Sequence[JobEvaluation], weights: Weights) -
     lines += [
         f"| **Overall** | {sum(overlaps)} of {PICKS_PER_JOB * count} | {sum(hits)} of {count} | "
         f"{sum(ndcgs) / count:.3f} (mean) |",
+        "",
+        _tie_note(evaluations),
         "",
         "Top 5 of the system, with the place in the answer key in brackets:",
         "",
