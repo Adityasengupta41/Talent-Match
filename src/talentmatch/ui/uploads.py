@@ -67,12 +67,12 @@ def replace_cv(
     try:
         pipeline.process_resume(resume_id, lambda: report("Understanding your skills"))
     except READ_ERRORS:
-        _try("remove the unread CV", lambda: store.delete_my_resume(resume_id))
+        attempt("remove the unread CV", lambda: store.delete_my_resume(resume_id))
         raise
     # The new CV is safe from here on. What fails now is done again on a later visit or upload.
-    _try("remove the old CV", lambda: _delete_others(store, resume_id))
+    attempt("remove the old CV", lambda: _delete_others(store, resume_id))
     report("Scoring jobs")
-    _try("score the new CV", lambda: pipeline.score_resume(resume_id))
+    attempt("score the new CV", lambda: pipeline.score_resume(resume_id))
     report("Done")
 
 
@@ -82,7 +82,8 @@ def _delete_others(store: CvStore, resume_id: str) -> None:
             store.delete_my_resume(other)
 
 
-def _try(what: str, action: Callable[[], None]) -> None:
+def attempt(what: str, action: Callable[[], None]) -> None:
+    """Do something that may fail without stopping the upload around it."""
     try:
         action()
     except DataError as error:

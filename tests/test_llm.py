@@ -6,7 +6,13 @@ import pytest
 from groq import Groq
 from pydantic import BaseModel
 
-from talentmatch.core.llm import LLM, LLMUnavailable, strict_schema, wrap_untrusted
+from talentmatch.core.llm import (
+    LLM,
+    DailyLimitReached,
+    LLMUnavailable,
+    strict_schema,
+    wrap_untrusted,
+)
 
 
 class Item(BaseModel):
@@ -152,3 +158,26 @@ def test_document_text_cannot_close_its_own_tags(closing: str) -> None:
     assert wrapped.endswith("\n</resume>")
     assert closing not in wrapped.removesuffix("</resume>")
     assert "a < b" in wrapped
+
+
+def test_counts_the_tokens_each_reply_reports() -> None:
+    usage = {"prompt_tokens": 3000, "completion_tokens": 900, "total_tokens": 3900}
+    response = reply(GOOD)
+    body = json.loads(response.content) | {"usage": usage}
+    llm = Server(httpx.Response(200, json=body), reply(GOOD)).llm()
+    llm.complete_json("sys", "usr", Answer)
+    llm.complete_json("sys", "usr", Answer)  # this reply reports nothing
+    assert (llm.requests_sent, llm.tokens_used) == (2, 3900)
+
+
+@pytest.mark.parametrize(
+    ("limit", "error"),
+    [("tokens per day (TPD)", DailyLimitReached), ("tokens per minute (TPM)", LLMUnavailable)],
+)
+def test_the_daily_limit_has_its_own_error(limit: str, error: type[Exception]) -> None:
+    body = {"error": {"message": f"Rate limit reached on {limit}: try again later"}}
+    server = Server(httpx.Response(429, json=body, headers={"retry-after": "900"}))
+    with pytest.raises(LLMUnavailable) as caught:
+        server.ask()
+    assert type(caught.value) is error
+    assert len(server.requests) == 1

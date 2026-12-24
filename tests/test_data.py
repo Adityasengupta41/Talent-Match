@@ -179,6 +179,10 @@ RECRUITER_CALLS = [
     ("create_job", DRAFT),
     ("update_job", "job", DRAFT),
     ("set_job_open", "job", False),
+    ("my_bulk_hashes", "job"),
+    ("upload_bulk_file", b"file", "pdf"),
+    ("insert_bulk_resume", "job", "path", "hash"),
+    ("delete_bulk_resume", "id"),
 ]
 
 
@@ -219,6 +223,22 @@ def test_another_recruiters_job_cannot_be_changed() -> None:
             change()
     assert db.tables["jobs"][0]["title"] == "Nurse"
     assert data.my_jobs() == []
+
+
+def test_bulk_files_belong_to_the_job_and_no_candidate() -> None:
+    data, db = make_data("recruiter")
+    path = data.upload_bulk_file(b"file", "docx")
+    assert path.startswith(f"{ME}/") and path.endswith(".docx")
+    resume_id = data.insert_bulk_resume("job", path, "hash")
+    sent = db.writes[-1][1][0]
+    assert sent["candidate_id"] is None and sent["job_id"] == "job"
+    add_cv(db, candidate_id=None, job_id="job", file_hash="read")
+    add_cv(db, candidate_id=None, job_id="other job", file_hash="elsewhere")
+    files = data.my_bulk_hashes("job")
+    assert {sha: file.is_read for sha, file in files.items()} == {"hash": False, "read": True}
+    data.delete_bulk_resume(resume_id)
+    assert set(data.my_bulk_hashes("job")) == {"read"}
+    assert db.files == {}
 
 
 def test_applying_twice_makes_one_application() -> None:

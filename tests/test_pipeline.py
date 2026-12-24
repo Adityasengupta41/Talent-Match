@@ -43,6 +43,11 @@ class BatchLLM:
         self.schemas: list[str] = []
         self.prompts: list[str] = []
         self.rubric: dict[str, Any] = {"title": "", "skills": []}
+        self.tokens_used = 0
+
+    @property
+    def requests_sent(self) -> int:
+        return len(self.schemas)
 
     def complete_json(self, system: str, user: str, schema: type[BaseModel]) -> BaseModel:
         self.schemas.append(schema.__name__)

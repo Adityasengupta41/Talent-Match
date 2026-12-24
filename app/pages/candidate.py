@@ -4,6 +4,7 @@ from contextlib import suppress
 
 import streamlit as st
 
+from talentmatch.core.extract import MAX_FILE_BYTES
 from talentmatch.core.pipeline import outdated_matches
 from talentmatch.db.client import DataError
 from talentmatch.db.data import Data, MyMatch, MyResume, OpenJob
@@ -16,7 +17,6 @@ from talentmatch.ui.uploads import READ_ERRORS, SAME_CV, NewFile, replace_cv, up
 # The picker keeps its file on every rerun, so these remember that the file was dealt with.
 HANDLED_KEY = "cv_handled_hash"
 MESSAGE_KEY = "cv_message"
-MAX_UPLOAD_MB = 5
 # Hashes of matches still missing after scoring, so that they are not asked for on every rerun.
 UNSCORABLE_KEY = "unscorable_matches"
 
@@ -37,7 +37,7 @@ def cv_upload(data: Data, resume: MyResume | None) -> None:
     picked = st.file_uploader(
         "Your CV (PDF or DOCX, up to 5 MB)",
         type=["pdf", "docx"],
-        max_upload_size=MAX_UPLOAD_MB,
+        max_upload_size=MAX_FILE_BYTES // (1024 * 1024),
         key="cv_file",
     )
     if picked is None:

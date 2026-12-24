@@ -4,7 +4,7 @@ import pytest
 import streamlit as st
 from samples import make_rubric
 from streamlit.testing.v1 import AppTest
-from test_candidate_page import Site, click, page_html, site  # noqa: F401
+from test_candidate_page import Site, click, page_html, pdf, site  # noqa: F401
 
 from talentmatch.core.llm import LLMUnavailable
 from talentmatch.core.models import EducationLevel
@@ -105,3 +105,27 @@ def test_another_recruiters_job_is_not_listed(desk: Site) -> None:
     desk.add_job("Secret", ["triage"], raw_jd="text", recruiter_id="someone-else")
     st.cache_data.clear()
     assert "Secret" not in page_html(desk.open())
+
+
+def test_resumes_are_added_and_a_second_upload_is_all_duplicates(desk: Site) -> None:
+    desk.add_job("Nurse", ["triage"], raw_jd="text")
+    files = [
+        ("a.pdf", pdf("I do triage."), "application/pdf"),
+        ("scan.pdf", pdf(""), "application/pdf"),
+    ]
+    app = click(desk.open(), "Candidates")
+    app.file_uploader[0].set_value(files).run()
+    assert any("2 new resumes, about 2 minutes" in caption.value for caption in app.caption)
+    click(app, "Add to this job")
+    assert not app.exception
+    table = app.dataframe[0].value
+    assert list(table["File"]) == ["a.pdf", "scan.pdf"]
+    assert "Added" in table["Result"][0] and "no readable text" in table["Reason"][1]
+    assert "1 candidate " in page_html(app)
+    (row,) = desk.db.tables["resumes"]
+    assert row["candidate_id"] is None
+    app.file_uploader[0].set_value(files[:1]).run()
+    assert any("Nothing new to add" in caption.value for caption in app.caption)
+    click(app, "Add to this job")
+    assert list(app.dataframe[0].value["Result"]) == ["Duplicate"]
+    assert len(desk.db.tables["resumes"]) == 1

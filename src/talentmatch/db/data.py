@@ -97,6 +97,12 @@ class MyJob:
     candidates: int  # scored applicants and bulk uploads
 
 
+@dataclass(frozen=True)
+class BulkFile:
+    resume_id: str
+    is_read: bool  # False if the upload was interrupted before the file was parsed
+
+
 class Data:
     """Data access for the user logged in to this browser session."""
 
@@ -269,6 +275,30 @@ class Data:
     def set_job_open(self, job_id: str, is_open: bool) -> None:
         self.require_role("recruiter")
         self._update_own_job(job_id, {"is_open": is_open})
+
+    def my_bulk_hashes(self, job_id: str) -> dict[str, BulkFile]:
+        """Return the files I uploaded for this job, by hash."""
+        self.require_role("recruiter")
+        rows = _run(
+            self._client.table("resumes")
+            .select("id, file_hash, read_on:parsed->>read_on")
+            .eq("job_id", job_id)
+            .eq("uploaded_by", self.user.id)
+            .execute
+        )
+        return {row["file_hash"]: BulkFile(row["id"], row["read_on"] is not None) for row in rows}
+
+    def upload_bulk_file(self, data: bytes, ext: str) -> str:
+        self.require_role("recruiter")
+        return self._upload(data, ext)
+
+    def insert_bulk_resume(self, job_id: str, path: str, sha256: str) -> str:
+        self.require_role("recruiter")
+        return self._insert_resume(path, sha256, candidate_id=None, job_id=job_id)
+
+    def delete_bulk_resume(self, resume_id: str) -> None:
+        self.require_role("recruiter")
+        self._delete_resume(resume_id)
 
     def _update_own_job(self, job_id: str, values: dict[str, Any]) -> None:
         query = self._client.table("jobs").update(values).eq("id", job_id)

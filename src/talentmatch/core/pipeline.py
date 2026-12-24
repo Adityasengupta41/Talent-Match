@@ -4,7 +4,7 @@ Ids are taken on trust here: callers check first that the user may act on them.
 """
 
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -14,6 +14,7 @@ from talentmatch.core.extract import CorruptFile, extract_text
 from talentmatch.core.llm import (
     LLM,
     JobMatch,
+    Usage,
     tip_template,
     verdict_template,
     write_tips,
@@ -113,6 +114,14 @@ class Pipeline:
     def draft_rubric(self, jd_text: str) -> JobRubric:
         """Read a job description. Raises ParseFailed, with a plain message, if that fails."""
         return parse_job(jd_text, self._llm)
+
+    def llm_usage(self) -> Usage:
+        """Return what this server has used so far, all users together."""
+        return Usage(self._llm.requests_sent, self._llm.tokens_used)
+
+    def unread_files(self, hashes: Collection[str]) -> set[str]:
+        """Return the hashes of files that nobody uploaded before. Each one costs a model call."""
+        return set(hashes) - self._repo.parsed_hashes(hashes)
 
     def score_resume(self, resume_id: str) -> None:
         """Score one resume against every open job, and write tips for its best ones."""

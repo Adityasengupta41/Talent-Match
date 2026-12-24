@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from textwrap import shorten
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import httpx
 from groq import APIStatusError, Groq, GroqError
@@ -91,6 +91,15 @@ class LLMUnavailable(Exception):
     """The model gave no usable answer."""
 
 
+class DailyLimitReached(LLMUnavailable):
+    """Groq's quota for the day is used up, so asking again soon is pointless."""
+
+
+class Usage(NamedTuple):
+    requests: int
+    tokens: int
+
+
 class Note(BaseModel):
     item: int  # which candidate or job of the batch the text is about
     text: str
@@ -117,10 +126,13 @@ class LLM:
         self._model = model
         self._sleep = sleep
         self.requests_sent = 0  # tries included, because each one uses up quota
+        self.tokens_used = 0
 
     def complete_json[Reply: BaseModel](self, system: str, user: str, schema: type[Reply]) -> Reply:
         """Ask for an answer in the shape of `schema`. Raises LLMUnavailable if none comes."""
         completion = self._ask(system, user, schema)
+        usage = getattr(completion, "usage", None)
+        self.tokens_used += usage.total_tokens if usage else 0
         # The SDK hands over a proxy's HTML error page as a plain string.
         choices = getattr(completion, "choices", None)
         content = choices[0].message.content if choices else None
@@ -157,6 +169,8 @@ class LLM:
                 )
             except APIStatusError as error:
                 wait = _wait_before_retry(error, attempt)
+                if wait is None and _daily_limit(error):
+                    raise DailyLimitReached("the daily quota is used up") from error
                 if wait is None:
                     raise LLMUnavailable(f"Groq answered {error.status_code}") from error
             except (GroqError, json.JSONDecodeError) as error:
@@ -196,6 +210,11 @@ def _wait_before_retry(error: APIStatusError, attempt: int) -> float | None:
     if wait is None:
         wait = FIRST_WAIT_SECONDS * 2 ** (attempt - 1)
     return wait if wait <= MAX_WAIT_SECONDS else None
+
+
+def _daily_limit(error: APIStatusError) -> bool:
+    """Groq names the limit in its message: "tokens per day (TPD)" or "requests per day (RPD)"."""
+    return error.status_code == 429 and "per day" in str(error)
 
 
 def _retry_after(response: httpx.Response) -> float | None:

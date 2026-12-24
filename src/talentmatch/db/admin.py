@@ -5,7 +5,7 @@ Pages under `app/` must never import this module.
 
 import itertools
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -175,6 +175,13 @@ class AdminRepo:
             .execute
         ).data
         return _read(CandidateProfile, rows[0]["parsed"], rows[0]["id"]) if rows else None
+
+    def parsed_hashes(self, hashes: Collection[str]) -> set[str]:
+        """Return those of the hashes whose file has been parsed for any resume."""
+        if not hashes:
+            return set()
+        query = self._client.table("resumes").select("file_hash").in_("file_hash", list(hashes))
+        return {row["file_hash"] for row in _run(query.not_.is_("parsed", None).execute).data}
 
     def save_parsed(
         self, resume_id: str, raw_text: str, profile: CandidateProfile, embedding: list[float]
