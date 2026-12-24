@@ -1,23 +1,41 @@
-"""Command line entry point: `talentmatch doctor`."""
+"""Command line entry point: `talentmatch doctor` and `talentmatch rank`."""
 
 import argparse
+import hashlib
+import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 
 import httpx
 from groq import Groq, GroqError
+from pydantic import BaseModel, ValidationError
 from supabase import PostgrestAPIError, StorageException, SupabaseException
 
 from talentmatch.config import (
     EMBEDDING_DIMENSIONS,
+    PROJECT_ROOT,
     Settings,
     SettingsError,
     get_settings,
 )
-from talentmatch.core.embeddings import EmbeddingModel, load_embedding_model
+from talentmatch.core.embeddings import (
+    Embedder,
+    EmbeddingModel,
+    get_embedder,
+    load_embedding_model,
+)
+from talentmatch.core.extract import ExtractError, extract_text
+from talentmatch.core.llm import LLM, get_llm, write_verdicts
+from talentmatch.core.models import CandidateProfile, JobRubric, MatchResult, Weights
+from talentmatch.core.parsing import ParseFailed, parse_job, parse_resume
+from talentmatch.core.pipeline import TOP_VERDICTS
+from talentmatch.core.scoring import score
 from talentmatch.db.admin import RESUME_BUCKET, AdminRepo, get_admin_repo
 
 TIMEOUT_SECONDS = 20
+# Holds personal details, so it must stay out of git. Delete it after changing a parse prompt.
+PARSED_CACHE_DIR = PROJECT_ROOT / ".cache" / "parsed"
 
 Check = tuple[str, Callable[[], str]]
 
@@ -139,9 +157,94 @@ def doctor() -> int:
         return 0 if run_checks(checks, secret_values(settings)) else 1
 
 
+def rank(
+    jd: Path, folder: Path, llm: LLM, embedder: Embedder, cache_dir: Path = PARSED_CACHE_DIR
+) -> int:
+    """Print the resumes in a folder ranked for one job. Never touches Supabase."""
+    # Word keeps a hidden "~$name.docx" next to every open document.
+    files = [
+        path
+        for path in (sorted(folder.iterdir()) if folder.is_dir() else [])
+        if path.suffix.lower() in (".pdf", ".docx") and not path.name.startswith("~$")
+    ]
+    if not files:
+        print(f"No PDF or DOCX files found in {folder}")
+        return 1
+    try:
+        rubric = _cached_rubric(jd, llm, cache_dir)
+    except (OSError, UnicodeDecodeError, ParseFailed) as error:
+        print(f"Could not read {jd}: {error}")
+        return 1
+
+    results: dict[str, MatchResult] = {}
+    failed = []
+    for number, path in enumerate(files, start=1):
+        print(f"Reading {number} of {len(files)}: {path.name}", flush=True)
+        try:
+            profile = _cached_profile(path, llm, cache_dir)
+        except (OSError, ExtractError, ParseFailed) as error:
+            failed.append(f"{path.name}: {error}")
+            continue
+        results[path.name] = score(profile, rubric, Weights(), embedder)
+
+    ranking = sorted(results.items(), key=lambda item: (-item[1].score, item[0]))
+    print(f"\n{rubric.title}\n")
+    _print_table(ranking)
+    top = dict(ranking[:TOP_VERDICTS])
+    for place, (name, verdict) in enumerate(write_verdicts(rubric, top, llm).items(), start=1):
+        print(f"\n{place}. {name}\n   {verdict}")
+    print(f"\nLLM calls: {llm.requests_sent}")
+    if failed:
+        print("\n".join(["", f"NOT RANKED, {len(failed)} files could not be read:", *failed]))
+    return 1 if failed else 0
+
+
+def _cached_rubric(jd: Path, llm: LLM, cache_dir: Path) -> JobRubric:
+    text = jd.read_text(encoding="utf-8-sig")  # Notepad may add a marker
+    name = hashlib.sha256(text.encode()).hexdigest()
+    # In its own folder, so that everything directly in the cache is a resume.
+    path = cache_dir / "jobs" / f"{name}.json"
+    return _cached(path, JobRubric, lambda: parse_job(text, llm))
+
+
+def _cached_profile(resume: Path, llm: LLM, cache_dir: Path) -> CandidateProfile:
+    extracted = extract_text(resume.read_bytes(), resume.name)
+    path = cache_dir / f"{extracted.sha256}.json"
+    return _cached(path, CandidateProfile, lambda: parse_resume(extracted.text, llm))
+
+
+def _cached[Model: BaseModel](path: Path, model: type[Model], parse: Callable[[], Model]) -> Model:
+    try:
+        return model.model_validate_json(path.read_bytes())
+    except (FileNotFoundError, ValidationError):
+        parsed = parse()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
+    return parsed
+
+
+def _print_table(ranking: Sequence[tuple[str, MatchResult]]) -> None:
+    width = max([len("File"), *(len(name) for name, _ in ranking)])
+    print(f"{'#':>2}  {'File':<{width}}  {'Score':>6}  {'Label':<7}  Missing must-haves")
+    for place, (name, result) in enumerate(ranking, start=1):
+        missing = ", ".join(result.missing_must_have) or "-"
+        print(f"{place:>2}  {name:<{width}}  {result.score:>6.2f}  {result.label:<7}  {missing}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="talentmatch")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor", help="check the settings, keys and embedding model")
-    parser.parse_args(argv)
-    return doctor()
+    rank_parser = commands.add_parser("rank", help="rank a folder of resumes for one job")
+    rank_parser.add_argument("--jd", type=Path, required=True, help="job description, a text file")
+    rank_parser.add_argument("--resumes", type=Path, required=True, help="folder of PDF and DOCX")
+    arguments = parser.parse_args(argv)
+    # The Windows console may lack a character that a model or a resume uses.
+    sys.stdout.reconfigure(errors="replace")
+    if arguments.command == "doctor":
+        return doctor()
+    try:
+        return rank(arguments.jd, arguments.resumes, get_llm(), get_embedder())
+    except SettingsError as error:
+        print(error)
+        return 1

@@ -1,0 +1,165 @@
+"""From an uploaded file to stored scores, verdicts and tips.
+
+Ids are taken on trust here: callers check first that the user may act on them.
+"""
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+from talentmatch.core.embeddings import Embedder, profile_text
+from talentmatch.core.extract import CorruptFile, extract_text
+from talentmatch.core.llm import LLM, JobMatch, tip_template, write_tips, write_verdicts
+from talentmatch.core.models import MatchResult
+from talentmatch.core.parsing import parse_resume
+from talentmatch.core.scoring import inputs_hash, score
+from talentmatch.db.admin import (
+    AdminRepo,
+    NewMatch,
+    ParsedResume,
+    ResumeFile,
+    ScorableJob,
+    StoredMatch,
+)
+from talentmatch.db.client import DataError
+
+TOP_VERDICTS = 5
+TOP_TIPS = 10
+
+
+@dataclass
+class _Pair:
+    """One resume against one job. `stored` is None if there is no match row or it is outdated."""
+
+    resume: ParsedResume
+    job: ScorableJob
+    stored: StoredMatch | None
+    result: MatchResult | None  # None while the stored row is good enough
+    score: float
+
+
+class Pipeline:
+    def __init__(self, repo: AdminRepo, llm: LLM, embedder: Embedder) -> None:
+        self._repo = repo
+        self._llm = llm
+        self._embedder = embedder
+
+    def process_resume(self, resume_id: str) -> None:
+        """Read an uploaded file and store its profile.
+
+        Raises an ExtractError, ParseFailed or DataError, all with a plain message, and then
+        stores nothing.
+        """
+        file = self._repo.resume_file(resume_id)
+        if file is None:
+            raise DataError("This resume no longer exists.")
+        _check_folder(file)
+        extracted = extract_text(self._repo.download(file.file_path), file.file_path)
+        # Users write the hash themselves. Trusting it would hand them the profile of any file
+        # whose hash they know, or let them plant a false profile for someone else's file.
+        if extracted.sha256 != file.file_hash:
+            raise CorruptFile("The file changed during the upload. Please upload it again.")
+        profile = self._repo.profile_by_hash(extracted.sha256)
+        if profile is None:
+            profile = parse_resume(extracted.text, self._llm)
+        embedding = self._embedder.embed([profile_text(profile)])[0].tolist()
+        self._repo.save_parsed(resume_id, extracted.text, profile, embedding)
+
+    def score_resume(self, resume_id: str) -> None:
+        """Score one resume against every open job, and write tips for its best ones."""
+        resume = self._repo.parsed_resume(resume_id)
+        if resume is None:
+            return
+        stored = {match.job_id: match for match in self._repo.resume_matches(resume_id)}
+        jobs = self._repo.open_jobs()
+        pairs = _best_first(self._pair(resume, job, stored.get(job.id)) for job in jobs)
+        old_top = _top_job_ids(stored, jobs)
+        new_tips = [p for p in pairs[:TOP_TIPS] if p.stored is None or p.job.id not in old_top]
+        items = {p.job.id: JobMatch(p.job.rubric, self._result(p)) for p in new_tips}
+        self._save(pairs, tips=write_tips(resume.profile, items, self._llm))
+
+    def score_job(self, job_id: str) -> None:
+        """Score a job's applicants and bulk uploads, and write verdicts for the best ones."""
+        job = self._repo.job(job_id)
+        if job is not None:
+            self._refresh_job(job, self._rank_pool(job))
+
+    def on_application(self, job_id: str, resume_id: str) -> None:
+        """Refresh the job's verdicts if the new applicant is among its best candidates."""
+        job = self._repo.job(job_id)
+        if job is None:
+            return
+        pairs = self._rank_pool(job)
+        if resume_id in {pair.resume.id for pair in pairs[:TOP_VERDICTS]}:
+            self._refresh_job(job, pairs)
+        else:
+            self._save(pairs)
+
+    def _rank_pool(self, job: ScorableJob) -> list[_Pair]:
+        stored = {match.resume_id: match for match in self._repo.job_matches(job.id)}
+        pool = self._repo.job_pool(job.id)
+        return _best_first(self._pair(resume, job, stored.get(resume.id)) for resume in pool)
+
+    def _refresh_job(self, job: ScorableJob, pairs: list[_Pair]) -> None:
+        # A verdict describes one candidate, so it stays true until that candidate's inputs change.
+        new = [p for p in pairs[:TOP_VERDICTS] if p.stored is None or not p.stored.verdict]
+        items = {pair.resume.id: self._result(pair) for pair in new}
+        self._save(pairs, verdicts=write_verdicts(job.rubric, items, self._llm))
+
+    def _pair(self, resume: ParsedResume, job: ScorableJob, stored: StoredMatch | None) -> _Pair:
+        current = inputs_hash(resume.profile, job.rubric, job.weights)
+        if stored is not None and stored.inputs_hash == current:
+            return _Pair(resume, job, stored, None, stored.score)
+        result = score(resume.profile, job.rubric, job.weights, self._embedder)
+        return _Pair(resume, job, None, result, result.score)
+
+    def _result(self, pair: _Pair) -> MatchResult:
+        if pair.result is None:
+            pair.result = score(
+                pair.resume.profile, pair.job.rubric, pair.job.weights, self._embedder
+            )
+        return pair.result
+
+    def _save(
+        self,
+        pairs: Iterable[_Pair],
+        verdicts: Mapping[str, str] | None = None,
+        tips: Mapping[str, str] | None = None,
+    ) -> None:
+        """Write new results and new texts. Pairs with neither are left alone."""
+        rows = []
+        for pair in pairs:
+            verdict = (verdicts or {}).get(pair.resume.id)
+            tip = (tips or {}).get(pair.job.id)
+            if pair.stored is not None and not verdict and not tip:
+                continue
+            result = self._result(pair)
+            old = pair.stored
+            rows.append(
+                NewMatch(
+                    resume_id=pair.resume.id,
+                    job_id=pair.job.id,
+                    result=result,
+                    verdict=verdict or (old.verdict if old else None),
+                    tip=tip or (old.tip if old else None) or tip_template(pair.job.rubric, result),
+                )
+            )
+        self._repo.save_matches(rows)
+
+
+def _check_folder(file: ResumeFile) -> None:
+    """Users write the path themselves, and the service role could read any folder."""
+    if not re.fullmatch(rf"{re.escape(file.uploaded_by)}/[\w-]+\.\w+", file.file_path):
+        raise DataError("This resume's file could not be found. Please upload it again.")
+
+
+def _best_first(pairs: Iterable[_Pair]) -> list[_Pair]:
+    """Equal scores keep a fixed order, so the same candidates get the verdicts every time."""
+    return sorted(pairs, key=lambda pair: (-pair.score, pair.resume.id, pair.job.id))
+
+
+def _top_job_ids(stored: Mapping[str, StoredMatch], jobs: Iterable[ScorableJob]) -> set[str]:
+    """The jobs that were in the candidate's top before now, closed ones left out."""
+    matches = [stored[job.id] for job in jobs if job.id in stored]
+    matches.sort(key=lambda match: (-match.score, match.job_id))
+    return {match.job_id for match in matches[:TOP_TIPS]}

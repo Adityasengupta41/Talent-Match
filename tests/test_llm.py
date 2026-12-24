@@ -44,10 +44,12 @@ class Server:
             raise response
         return response
 
-    def ask(self) -> Answer:
+    def llm(self) -> LLM:
         http = httpx.Client(transport=httpx.MockTransport(self._handle))
-        client = Groq(api_key="test", http_client=http)
-        return LLM(client, "test-model", self.waits.append).complete_json("sys", "usr", Answer)
+        return LLM(Groq(api_key="test", http_client=http), "test-model", self.waits.append)
+
+    def ask(self) -> Answer:
+        return self.llm().complete_json("sys", "usr", Answer)
 
 
 def test_asks_for_a_strict_schema_and_returns_a_validated_answer() -> None:
@@ -93,6 +95,13 @@ def test_unreadable_retry_after_falls_back_to_the_normal_wait() -> None:
     server = Server(httpx.Response(429, headers={"retry-after": "soon"}), reply(GOOD))
     server.ask()
     assert server.waits == [2]
+
+
+def test_every_try_counts_as_a_request() -> None:
+    server = Server(httpx.Response(503), reply(GOOD))
+    llm = server.llm()
+    llm.complete_json("sys", "usr", Answer)
+    assert llm.requests_sent == 2
 
 
 def test_gives_up_after_three_tries() -> None:

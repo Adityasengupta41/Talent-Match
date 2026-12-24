@@ -36,6 +36,10 @@ EMAIL_TAKEN_CODES = ("user_already_exists", "email_exists")
 QUERY_ERRORS = (PostgrestAPIError, httpx.HTTPError)
 
 
+class DataError(Exception):
+    """A read or write failed. The message is plain and safe to show to a visitor."""
+
+
 class AuthError(Exception):
     """Login or sign-up failed. The message is plain and safe to show to a visitor."""
 

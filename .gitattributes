@@ -1,0 +1,3 @@
+# Never convert line endings inside these: it would corrupt them.
+*.pdf binary
+*.docx binary

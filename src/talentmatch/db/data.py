@@ -10,6 +10,7 @@ from dataclasses import replace
 from talentmatch.db.client import (
     QUERY_ERRORS,
     USER_KEY,
+    DataError,
     Role,
     SessionUser,
     State,
@@ -19,10 +20,6 @@ from talentmatch.db.client import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class DataError(Exception):
-    """A read or write failed. The message is plain and safe to show to a visitor."""
 
 
 class Data:
