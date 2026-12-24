@@ -33,6 +33,15 @@ def all_weak(candidates: Sequence[Candidate]) -> bool:
     return all(candidate.score < CONFIG.stretch_from for candidate in candidates)
 
 
+def needs_human_look(candidates: Sequence[Candidate]) -> list[tuple[int, Candidate]]:
+    """Return everyone whose CV may have been misread, with their place, whatever their score."""
+    return [
+        (place, candidate)
+        for place, candidate in enumerate(candidates, start=1)
+        if candidate.health and candidate.health.parse_confidence == "low"
+    ]
+
+
 def ranking_csv(candidates: Sequence[Candidate]) -> bytes:
     """Write the full ranking, best first, in the encoding that Excel recognises by itself."""
     file = io.StringIO(newline="")

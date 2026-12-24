@@ -5,8 +5,14 @@ import streamlit as st
 from talentmatch.db.client import DataError
 from talentmatch.db.data import Candidate, Data
 from talentmatch.ui import services
-from talentmatch.ui.cards import candidate_card
-from talentmatch.ui.results import all_weak, display_name, ranking_csv, source_name
+from talentmatch.ui.cards import REVIEW_MANUALLY, candidate_card
+from talentmatch.ui.results import (
+    all_weak,
+    display_name,
+    needs_human_look,
+    ranking_csv,
+    source_name,
+)
 
 TOP_CHOICES = [3, 4, 5]
 # The job whose scores were brought up to date since its page was opened.
@@ -45,9 +51,19 @@ def results(data: Data, job_id: str) -> None:
         with st.container(key=f"card-{candidate.match_id}"):
             st.html(candidate_card(candidate, place))
             _candidate_buttons(candidate, data)
+    human_look(candidates)
     if len(candidates) > top:
         st.subheader("Everyone else")
-        _table(candidates[top:], top + 1)
+        _table(list(enumerate(candidates, start=1))[top:], key="other_candidates")
+
+
+def human_look(candidates: list[Candidate]) -> None:
+    """List every candidate whose CV may have been misread. Draws nothing if there are none."""
+    unsure = needs_human_look(candidates)
+    if unsure:
+        st.subheader("Needs a human look")
+        st.caption(f"{REVIEW_MANUALLY}, so the score may be wrong.")
+        _table(unsure, key="human_look")
 
 
 def _score(job_id: str) -> None:
@@ -97,7 +113,7 @@ def _save_shortlist(data: Data, candidate: Candidate, key: str) -> None:
     load_candidates.clear()
 
 
-def _table(candidates: list[Candidate], first_place: int) -> None:
+def _table(placed: list[tuple[int, Candidate]], key: str) -> None:
     st.dataframe(
         [
             {
@@ -109,8 +125,8 @@ def _table(candidates: list[Candidate], first_place: int) -> None:
                 "Status": candidate.status,
                 "Source": source_name(candidate),
             }
-            for place, candidate in enumerate(candidates, start=first_place)
+            for place, candidate in placed
         ],
         hide_index=True,
-        key="other_candidates",
+        key=key,
     )

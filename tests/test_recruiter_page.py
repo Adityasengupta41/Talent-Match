@@ -4,7 +4,7 @@ import re
 
 import pytest
 import streamlit as st
-from samples import make_profile, make_rubric
+from samples import INJECTION, flagged_report, make_profile, make_report, make_rubric
 from streamlit.testing.v1 import AppTest
 from test_candidate_page import Site, click, page_html, pdf, site  # noqa: F401
 
@@ -174,6 +174,24 @@ def test_opening_a_job_scores_and_ranks_applicants_and_uploads(ranked: Site) -> 
     assert "Text 1 of call 1." in html  # one batched call wrote all verdicts
     assert ranked.llm.schemas == ["NotesReply"]
     assert list(app.dataframe[0].value["#"]) == [6, 7]
+
+
+def test_a_card_shows_the_flags_and_misread_cvs_are_listed_below(ranked: Site) -> None:
+    resumes = ranked.db.tables["resumes"]
+    resumes[0]["health"] = flagged_report().model_dump(mode="json")
+    for row in resumes[1:]:
+        row["health"] = make_report().model_dump(mode="json")
+    resumes[-1]["health"] = make_report(parse_confidence="low").model_dump(mode="json")
+    app = click(ranked.open(), "Candidates")
+    assert not app.exception
+    asha, _, others = page_html(app).partition("2. Candidate #2")
+    assert "⚠ Hidden text removed" in asha and INJECTION in asha
+    assert "⚠" not in others
+    assert "Needs a human look" in [heading.value for heading in app.subheader]
+    unsure = app.dataframe[0].value
+    last = max(m["resume_id"] for m in ranked.db.tables["matches"])
+    assert last == resumes[-1]["id"]
+    assert list(unsure["Name"]) == ["Other 4"] and list(unsure["#"]) == [7]
 
 
 def test_the_number_of_cards_can_be_changed(ranked: Site) -> None:

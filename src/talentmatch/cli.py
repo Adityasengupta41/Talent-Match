@@ -30,8 +30,15 @@ from talentmatch.core.embeddings import (
     load_embedding_model,
 )
 from talentmatch.core.extract import ExtractError, extract_text
-from talentmatch.core.llm import LLM, get_llm, write_verdicts
-from talentmatch.core.models import CandidateProfile, JobRubric, MatchResult, Weights
+from talentmatch.core.health import HEALTH_VERSION, health_report
+from talentmatch.core.llm import LLM, ReviewedMatch, get_llm, write_verdicts
+from talentmatch.core.models import (
+    CandidateProfile,
+    HealthReport,
+    JobRubric,
+    MatchResult,
+    Weights,
+)
 from talentmatch.core.parsing import ParseFailed, parse_job, parse_resume
 from talentmatch.core.pipeline import TOP_VERDICTS
 from talentmatch.core.scoring import SCORING_VERSION, score
@@ -237,11 +244,12 @@ def rank(
         return 1
 
     results: dict[str, MatchResult] = {}
+    reports: dict[str, HealthReport] = {}
     failed = []
     for number, path in enumerate(files, start=1):
         print(f"Reading {number} of {len(files)}: {path.name}", flush=True)
         try:
-            profile = _cached_profile(path, llm, cache_dir)
+            profile, reports[path.name] = _cached_profile(path, llm, cache_dir)
         except (OSError, ExtractError, ParseFailed) as error:
             failed.append(f"{path.name}: {error}")
             continue
@@ -250,7 +258,8 @@ def rank(
     ranking = _best_first(results)
     print(f"\n{rubric.title}\n")
     _print_table(ranking)
-    top = dict(ranking[:TOP_VERDICTS])
+    _print_flags(ranking, reports)
+    top = {name: ReviewedMatch(result, reports[name]) for name, result in ranking[:TOP_VERDICTS]}
     for place, (name, verdict) in enumerate(write_verdicts(rubric, top, llm).items(), start=1):
         print(f"\n{place}. {name}\n   {verdict}")
     print(f"\nLLM calls: {llm.requests_sent}")
@@ -282,10 +291,14 @@ def _rubric_path(text: str, cache_dir: Path) -> Path:
     return cache_dir / "jobs" / f"{hashlib.sha256(text.encode()).hexdigest()}.json"
 
 
-def _cached_profile(resume: Path, llm: LLM, cache_dir: Path) -> CandidateProfile:
-    extracted = extract_text(resume.read_bytes(), resume.name)
+def _cached_profile(
+    resume: Path, llm: LLM, cache_dir: Path
+) -> tuple[CandidateProfile, HealthReport]:
+    data = resume.read_bytes()
+    extracted = extract_text(data, resume.name)
     path = cache_dir / f"{extracted.sha256}.json"
-    return _cached(path, CandidateProfile, lambda: parse_resume(extracted.text, llm))
+    profile = _cached(path, CandidateProfile, lambda: parse_resume(extracted.text, llm))
+    return profile, health_report(data, extracted.inspection, profile)
 
 
 def _cached[Model: BaseModel](path: Path, model: type[Model], parse: Callable[[], Model]) -> Model:
@@ -493,7 +506,7 @@ Written by `talentmatch evaluate`. Do not edit by hand: the next run replaces it
 
 - Date: {date.today()}
 - `SCORING_VERSION`: {SCORING_VERSION}
-- `HEALTH_VERSION`: none, resume health checks are not part of this build
+- `HEALTH_VERSION`: {HEALTH_VERSION}. Health reports never change a score
 - Resumes: {resumes}, parsed on {read}
 
 ## How the numbers are computed
@@ -532,6 +545,19 @@ def _print_table(ranking: Sequence[tuple[str, MatchResult]]) -> None:
     for place, (name, result) in enumerate(ranking, start=1):
         missing = ", ".join(result.missing_must_have) or "-"
         print(f"{place:>2}  {name:<{width}}  {result.score:>6.2f}  {result.label:<7}  {missing}")
+
+
+def _print_flags(
+    ranking: Sequence[tuple[str, MatchResult]], reports: Mapping[str, HealthReport]
+) -> None:
+    """Print what the health checks found, for the files where they found something."""
+    print("\nHealth checks")
+    for place, (name, _) in enumerate(ranking, start=1):
+        report = reports[name]
+        found = [check.title for check in report.checks if check.status != "ok"]
+        if found:
+            print(f"{place:>2}  {name}: parse confidence {report.parse_confidence}")
+            print("".join(f"      - {title}\n" for title in found), end="")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

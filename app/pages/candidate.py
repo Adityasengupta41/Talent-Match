@@ -9,7 +9,7 @@ from talentmatch.core.pipeline import outdated_matches
 from talentmatch.db.client import DataError
 from talentmatch.db.data import Data, MyMatch, MyResume, OpenJob
 from talentmatch.ui.auth import require_role, sidebar_account
-from talentmatch.ui.cards import job_card, profile_card
+from talentmatch.ui.cards import health_card, job_card, profile_card
 from talentmatch.ui.job_list import RankedJob, filter_jobs, most_common_gap, rank_jobs
 from talentmatch.ui.services import get_pipeline
 from talentmatch.ui.uploads import READ_ERRORS, SAME_CV, NewFile, replace_cv, upload_problem
@@ -86,6 +86,7 @@ def current_jobs(data: Data, resume: MyResume) -> list[RankedJob]:
             st.warning("Some scores could not be updated. Reload in a minute to try again.")
         else:
             load_jobs.clear()
+            load_resume.clear()  # scoring also renews an old health report
             st.session_state[UNSCORABLE_KEY] = outdated_hashes(data, resume)
     return rank_jobs(*load_jobs(data.user.id, resume.id, data))
 
@@ -155,6 +156,8 @@ def main() -> None:
         with st.expander("What we understood", expanded=True):
             st.html(profile_card(resume.profile))
             st.caption("Wrong? Edit your CV and upload it again.")
+            if resume.health:
+                st.html(health_card(resume.health, resume.profile))
         job_list(data, resume)
     except DataError as error:
         st.error(str(error))

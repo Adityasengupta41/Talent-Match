@@ -17,6 +17,7 @@ from supabase import StorageException
 from talentmatch.core.models import (
     CandidateProfile,
     ComponentScores,
+    HealthReport,
     JobRubric,
     Label,
     MatchedSkill,
@@ -54,6 +55,7 @@ class MyResume:
     id: str
     file_hash: str
     profile: CandidateProfile
+    health: HealthReport | None = None  # None until the file is processed again
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,7 @@ class Candidate:
     missing_nice_to_have: list[str]
     verdict: str
     status: MatchStatus
+    health: HealthReport | None = None  # None until the job is scored again
 
 
 class Data:
@@ -195,7 +198,7 @@ class Data:
         self.require_role("candidate")
         rows = _run(
             self._client.table("resumes")
-            .select("id, file_hash, parsed")
+            .select("id, file_hash, parsed, health")
             .eq("candidate_id", self.user.id)
             .not_.is_("parsed", None)
             .order("created_at", desc=True)
@@ -209,7 +212,8 @@ class Data:
         except ValidationError:
             logger.warning("Resume %s has an unreadable profile", rows[0]["id"])
             return None
-        return MyResume(rows[0]["id"], rows[0]["file_hash"], profile)
+        row = rows[0]
+        return MyResume(row["id"], row["file_hash"], profile, _health(row["health"], row["id"]))
 
     def my_resume_ids(self) -> list[str]:
         """Return every CV row of mine, unread leftovers included."""
@@ -338,7 +342,7 @@ class Data:
             self._client.table("matches")
             .select(
                 "id, resume_id, score, label, breakdown, matched_skills, missing_skills, verdict, "
-                "status, resumes(candidate_id, name:parsed->personal->>name)"
+                "status, resumes(candidate_id, health, name:parsed->personal->>name)"
             )
             .eq("job_id", job_id)
             .execute
@@ -484,7 +488,17 @@ def _candidate(row: dict[str, Any]) -> Candidate:
         missing_nice_to_have=row["missing_skills"]["nice_to_have"],
         verdict=row["verdict"] or "",
         status=row["status"],
+        health=_health(resume.get("health"), row["resume_id"]),
     )
+
+
+def _health(stored: Any, resume_id: str) -> HealthReport | None:
+    """An unreadable report counts as missing: a candidate must not vanish because of it."""
+    try:
+        return HealthReport.model_validate(stored) if stored else None
+    except ValidationError:
+        logger.warning("Resume %s has an unreadable health report", resume_id)
+        return None
 
 
 def _job_row(draft: JobDraft) -> dict[str, Any]:

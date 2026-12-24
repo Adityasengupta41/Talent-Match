@@ -10,9 +10,9 @@ import pytest
 import streamlit as st
 from fakes import FakeSupabase
 from pydantic import SecretStr
-from samples import make_rubric
+from samples import INJECTION, make_rubric
 from streamlit.testing.v1 import AppTest
-from test_pipeline import BatchLLM, FlatModel
+from test_pipeline import BatchLLM, FlatModel, hiding_pdf
 
 from talentmatch.config import PROJECT_ROOT
 from talentmatch.core.embeddings import Embedder
@@ -91,6 +91,14 @@ def test_first_upload_shows_the_profile_with_its_proof(site: Site) -> None:
     assert "<summary>triage</summary>" in page_html(app)
     assert "“triage”" in page_html(app)
     assert len(site.db.tables["resumes"]) == len(site.db.files) == 1
+
+
+def test_the_health_card_reports_hidden_text(site: Site) -> None:
+    app = pick(site.open(), hiding_pdf("I do triage."))
+    assert not app.exception
+    html = page_html(app)
+    assert "Resume health" in html and "Hidden text found" in html
+    assert INJECTION in html and "do not use this text" in html
 
 
 def test_a_rerun_does_not_upload_again_and_the_same_file_is_a_no_op(site: Site) -> None:

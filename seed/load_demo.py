@@ -29,6 +29,7 @@ from talentmatch.cli import PARSED_CACHE_DIR, SEED_DIR, saved_profile, saved_rub
 from talentmatch.config import Settings, SettingsError, get_settings
 from talentmatch.core.embeddings import Embedder, get_embedder, profile_text
 from talentmatch.core.extract import ExtractError, extract_text
+from talentmatch.core.health import health_report
 from talentmatch.core.llm import LLM, LLMUnavailable, get_llm
 from talentmatch.core.models import JobRubric
 from talentmatch.core.pipeline import Pipeline
@@ -220,7 +221,7 @@ class DemoLoader:
     def _rows(self, account: Account, column: str, value: str) -> dict[str, dict[str, Any]]:
         """The account's own uploads for one job or candidate, by file hash."""
         table = account.client.table("resumes")
-        query = table.select("id, file_hash, parsed").eq("uploaded_by", account.id)
+        query = table.select("id, file_hash, parsed, health").eq("uploaded_by", account.id)
         return {row["file_hash"]: row for row in query.eq(column, value).execute().data}
 
     def _store(
@@ -236,7 +237,8 @@ class DemoLoader:
         profile = saved_profile(file_hash, self._cache_dir)
         if profile is None:
             return None
-        text = extract_text(data, path.name).text
+        extracted = extract_text(data, path.name)
+        health = health_report(data, extracted.inspection, profile)
         row = stored.get(file_hash)
         if row is None:
             extension = path.suffix.lower()
@@ -247,9 +249,10 @@ class DemoLoader:
             values = owner | {"file_path": file_path, "file_hash": file_hash}
             row = account.client.table("resumes").insert(values).execute().data[0]
         # Also repairs a row whose run stopped here, and picks up a newer parse of the same file.
-        if row.get("parsed") != profile.model_dump(mode="json"):
+        saved = row.get("parsed"), row.get("health")
+        if saved != (profile.model_dump(mode="json"), health.model_dump(mode="json")):
             embedding = self._embedder.embed([profile_text(profile)])[0].tolist()
-            self._repo.save_parsed(row["id"], text, profile, embedding)
+            self._repo.save_parsed(row["id"], extracted.text, profile, embedding, health)
         return row["id"]
 
     def _apply(self, jobs: Sequence[Job]) -> None:

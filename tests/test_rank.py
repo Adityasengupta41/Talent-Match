@@ -5,6 +5,7 @@ import pymupdf
 import pytest
 from fakes import FakeLLM
 from pydantic import BaseModel
+from test_pipeline import hiding_pdf
 
 from talentmatch import cli
 from talentmatch.config import SettingsError
@@ -96,6 +97,17 @@ def test_rank_prints_the_best_first_with_gaps_verdicts_and_calls(
     assert "LLM calls: 4" in lines
     assert "notes.txt" not in output
     assert "~$" not in output
+
+
+def test_rank_lists_what_the_health_checks_found(
+    folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (folder / "resumes" / "c_hiding.pdf").write_bytes(hiding_pdf("Knows triage"))
+    run(folder, ReadingLLM())
+    output = capsys.readouterr().out
+    _, _, found = output.partition("c_hiding.pdf: parse confidence")
+    assert "Hidden text found" in found and "Text aimed at AI screeners" in found
+    assert "hidden text was found and ignored" in output
 
 
 def test_a_second_run_parses_nothing_again(

@@ -3,17 +3,20 @@
 Ids are taken on trust here: callers check first that the user may act on them.
 """
 
+import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from talentmatch.core.embeddings import Embedder, profile_text
-from talentmatch.core.extract import CorruptFile, extract_text
+from talentmatch.core.extract import CorruptFile, Extracted, ExtractError, extract_text
+from talentmatch.core.health import HEALTH_VERSION, health_report
 from talentmatch.core.llm import (
     LLM,
     JobMatch,
+    ReviewedMatch,
     Usage,
     tip_template,
     verdict_template,
@@ -32,6 +35,8 @@ from talentmatch.db.admin import (
     StoredMatch,
 )
 from talentmatch.db.client import DataError
+
+logger = logging.getLogger(__name__)
 
 TOP_VERDICTS = 5
 TOP_TIPS = 10
@@ -90,26 +95,48 @@ class Pipeline:
     def process_resume(
         self, resume_id: str, on_text_read: Callable[[], None] = lambda: None
     ) -> None:
-        """Read an uploaded file and store its profile. `on_text_read` lets a page show progress.
+        """Read an uploaded file and store its profile and its health report.
+
+        `on_text_read` lets a page show progress.
 
         Raises an ExtractError, ParseFailed or DataError, all with a plain message, and then
         stores nothing.
         """
-        file = self._repo.resume_file(resume_id)
-        if file is None:
-            raise DataError("This resume no longer exists.")
-        _check_folder(file)
-        extracted = extract_text(self._repo.download(file.file_path), file.file_path)
-        # Users write the hash themselves. Trusting it would hand them the profile of any file
-        # whose hash they know, or let them plant a false profile for someone else's file.
-        if extracted.sha256 != file.file_hash:
-            raise CorruptFile("The file changed during the upload. Please upload it again.")
+        data, extracted = self._read_file(resume_id)
         on_text_read()
         profile = self._repo.profile_by_hash(extracted.sha256)
         if profile is None:
             profile = parse_resume(extracted.text, self._llm)
         embedding = self._embedder.embed([profile_text(profile)])[0].tolist()
-        self._repo.save_parsed(resume_id, extracted.text, profile, embedding)
+        health = health_report(data, extracted.inspection, profile)
+        self._repo.save_parsed(resume_id, extracted.text, profile, embedding, health)
+
+    def _read_file(self, resume_id: str) -> tuple[bytes, Extracted]:
+        file = self._repo.resume_file(resume_id)
+        if file is None:
+            raise DataError("This resume no longer exists.")
+        _check_folder(file)
+        data = self._repo.download(file.file_path)
+        extracted = extract_text(data, file.file_path)
+        # Users write the hash themselves. Trusting it would hand them the profile of any file
+        # whose hash they know, or let them plant a false profile for someone else's file.
+        if extracted.sha256 != file.file_hash:
+            raise CorruptFile("The file changed during the upload. Please upload it again.")
+        return data, extracted
+
+    def _with_health(self, resume: ParsedResume) -> ParsedResume:
+        """Redo a report that is missing or older than the checks. This needs no model call."""
+        if resume.health is not None and resume.health.version == HEALTH_VERSION:
+            return resume
+        try:
+            data, extracted = self._read_file(resume.id)
+            health = health_report(data, extracted.inspection, resume.profile)
+            self._repo.save_health(resume.id, health)
+        except (ExtractError, DataError) as error:
+            # Scores do not depend on the report, so they must not wait for it.
+            logger.warning("No new health report for %s: %s", resume.id, type(error).__name__)
+            return resume
+        return replace(resume, health=health)
 
     def draft_rubric(self, jd_text: str) -> JobRubric:
         """Read a job description. Raises ParseFailed, with a plain message, if that fails."""
@@ -128,6 +155,7 @@ class Pipeline:
         resume = self._repo.parsed_resume(resume_id)
         if resume is None:
             return
+        resume = self._with_health(resume)
         stored = {match.job_id: match for match in self._repo.resume_matches(resume_id)}
         pairs = _best_first(
             self._pair(resume, job, stored.get(job.id)) for job in self._repo.open_jobs()
@@ -155,13 +183,13 @@ class Pipeline:
 
     def _rank_pool(self, job: ScorableJob) -> list[_Pair]:
         stored = {match.resume_id: match for match in self._repo.job_matches(job.id)}
-        pool = self._repo.job_pool(job.id)
+        pool = map(self._with_health, self._repo.job_pool(job.id))
         return _best_first(self._pair(resume, job, stored.get(resume.id)) for resume in pool)
 
     def _refresh_job(self, job: ScorableJob, pairs: list[_Pair]) -> None:
         # A verdict describes one candidate, so it stays true until that candidate's inputs change.
         new = [pair for pair in pairs[:TOP_VERDICTS] if self._needs_verdict(pair)]
-        items = {pair.resume.id: self._result(pair) for pair in new}
+        items = {p.resume.id: ReviewedMatch(self._result(p), p.resume.health) for p in new}
         self._save(pairs, verdicts=write_verdicts(job.rubric, items, self._llm))
 
     def _needs_tip(self, pair: _Pair) -> bool:
@@ -178,9 +206,10 @@ class Pipeline:
     def _needs_verdict(self, pair: _Pair) -> bool:
         if pair.stored is None or not pair.stored.verdict:
             return True
-        return self._may_retry(pair.stored) and pair.stored.verdict == verdict_template(
-            pair.job.rubric, self._result(pair)
-        )
+        if not self._may_retry(pair.stored):
+            return False
+        reviewed = ReviewedMatch(self._result(pair), pair.resume.health)
+        return pair.stored.verdict == verdict_template(pair.job.rubric, reviewed)
 
     def _may_retry(self, stored: StoredMatch) -> bool:
         return self._now() - stored.updated_at >= RETRY_TEMPLATES_AFTER

@@ -16,7 +16,13 @@ from supabase import AuthError as SupabaseAuthError
 from supabase import Client, ClientOptions, StorageException, create_client
 
 from talentmatch.config import Settings, get_settings
-from talentmatch.core.models import CandidateProfile, JobRubric, MatchResult, Weights
+from talentmatch.core.models import (
+    CandidateProfile,
+    HealthReport,
+    JobRubric,
+    MatchResult,
+    Weights,
+)
 from talentmatch.db.client import EMAIL_TAKEN_CODES, QUERY_ERRORS, DataError, Role, check_role
 
 logger = logging.getLogger(__name__)
@@ -24,6 +30,7 @@ logger = logging.getLogger(__name__)
 RESUME_BUCKET = "resumes"
 TIMEOUT_SECONDS = 20
 USERS_PER_PAGE = 100
+PARSED_COLUMNS = "id, parsed, health"
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,7 @@ class ResumeFile:
 class ParsedResume:
     id: str
     profile: CandidateProfile
+    health: HealthReport | None  # None if the file was read before there were reports
 
 
 @dataclass(frozen=True)
@@ -189,18 +197,28 @@ class AdminRepo:
         return {row["file_hash"] for row in _run(query.not_.is_("parsed", None).execute).data}
 
     def save_parsed(
-        self, resume_id: str, raw_text: str, profile: CandidateProfile, embedding: list[float]
+        self,
+        resume_id: str,
+        raw_text: str,
+        profile: CandidateProfile,
+        embedding: list[float],
+        health: HealthReport,
     ) -> None:
         values = {
             "raw_text": raw_text,
             "parsed": profile.model_dump(mode="json"),
             "embedding": embedding,
+            "health": health.model_dump(mode="json"),
         }
+        _run(self._client.table("resumes").update(values).eq("id", resume_id).execute)
+
+    def save_health(self, resume_id: str, health: HealthReport) -> None:
+        values = {"health": health.model_dump(mode="json")}
         _run(self._client.table("resumes").update(values).eq("id", resume_id).execute)
 
     def parsed_resume(self, resume_id: str) -> ParsedResume | None:
         """Return the resume if it exists and has been parsed."""
-        query = self._client.table("resumes").select("id, parsed").eq("id", resume_id)
+        query = self._client.table("resumes").select(PARSED_COLUMNS).eq("id", resume_id)
         return next(iter(_parsed_resumes(query)), None)
 
     def job_pool(self, job_id: str) -> list[ParsedResume]:
@@ -208,12 +226,12 @@ class AdminRepo:
         applications = _run(
             self._client.table("applications").select("candidate_id").eq("job_id", job_id).execute
         ).data
-        uploads = self._client.table("resumes").select("id, parsed").eq("job_id", job_id)
+        uploads = self._client.table("resumes").select(PARSED_COLUMNS).eq("job_id", job_id)
         if not applications:
             return _parsed_resumes(uploads)
         applicants = [row["candidate_id"] for row in applications]
-        own_cvs = self._client.table("resumes").select("id, parsed").in_("candidate_id", applicants)
-        return _parsed_resumes(uploads) + _parsed_resumes(own_cvs)
+        own_cvs = self._client.table("resumes").select(PARSED_COLUMNS)
+        return _parsed_resumes(uploads) + _parsed_resumes(own_cvs.in_("candidate_id", applicants))
 
     def job(self, job_id: str) -> ScorableJob | None:
         """Return the job if it exists and has a rubric."""
@@ -270,9 +288,13 @@ def _run[Reply](call: Callable[[], Reply]) -> Reply:
 
 
 def _parsed_resumes(query: Any) -> list[ParsedResume]:
-    rows = _run(query.not_.is_("parsed", None).execute).data
-    profiles = ((row["id"], _read(CandidateProfile, row["parsed"], row["id"])) for row in rows)
-    return [ParsedResume(id_, profile) for id_, profile in profiles if profile]
+    resumes = []
+    for row in _run(query.not_.is_("parsed", None).execute).data:
+        profile = _read(CandidateProfile, row["parsed"], row["id"])
+        if profile:
+            health = _read(HealthReport, row["health"], row["id"]) if row["health"] else None
+            resumes.append(ParsedResume(row["id"], profile, health))
+    return resumes
 
 
 def _scorable_jobs(query: Any) -> list[ScorableJob]:

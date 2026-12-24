@@ -9,10 +9,12 @@ import pymupdf
 import pytest
 from fakes import MemorySupabase
 from pydantic import BaseModel
+from samples import INJECTION, make_report
 from supabase import PostgrestAPIError
 
 from talentmatch.core.embeddings import Embedder
 from talentmatch.core.extract import CorruptFile, NoTextFound
+from talentmatch.core.health import HEALTH_VERSION
 from talentmatch.core.llm import LLMUnavailable, NotesReply
 from talentmatch.core.models import (
     CandidateProfile,
@@ -108,6 +110,7 @@ class World:
             "raw_text": None,
             "parsed": None,
             "embedding": None,
+            "health": None,
         } | changes
         self.db.tables["resumes"].append(row)
         self.db.files[row["file_path"]] = data
@@ -118,7 +121,12 @@ class World:
     ) -> None:
         """Add a parsed resume with the first `skills` of SKILLS."""
         self.add_file(
-            id_, id_.encode(), candidate_id=candidate, job_id=job, parsed=profile(*SKILLS[:skills])
+            id_,
+            id_.encode(),
+            candidate_id=candidate,
+            job_id=job,
+            parsed=profile(*SKILLS[:skills]),
+            health=make_report().model_dump(mode="json"),
         )
 
     def add_job(self, id_: str, must: list[str] | None = None, **changes: Any) -> dict[str, Any]:
@@ -182,6 +190,14 @@ def pdf(text: str) -> bytes:
         return document.tobytes()
 
 
+def hiding_pdf(text: str) -> bytes:
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), text)
+        page.insert_text((72, 400), INJECTION, fontsize=1, color=(1, 1, 1))
+        return document.tobytes()
+
+
 @pytest.fixture
 def world() -> World:
     return World()
@@ -193,7 +209,49 @@ def test_process_resume_stores_text_profile_and_embedding(world: World) -> None:
     assert row["raw_text"] == "Did triage daily"
     assert [skill["name"] for skill in row["parsed"]["skills"]] == ["triage"]
     assert row["embedding"] == [1.0, 0.0]
-    assert [set(rows[0]) for _, rows in world.db.writes] == [{"raw_text", "parsed", "embedding"}]
+    assert row["health"]["version"] == HEALTH_VERSION
+    sent = {"raw_text", "parsed", "embedding", "health"}
+    assert [set(rows[0]) for _, rows in world.db.writes] == [sent]
+
+
+def test_hidden_text_reaches_the_report_but_not_the_model(world: World) -> None:
+    row = world.add_file("r1", hiding_pdf("Did triage daily"), candidate_id="c1")
+    world.pipeline.process_resume("r1")
+    assert INJECTION not in world.llm.prompts[0]
+    assert INJECTION not in row["raw_text"]
+    assert row["health"]["hidden_text_removed"] and row["health"]["injection_suspected"]
+    world.add_job("j1")
+    world.apply("j1", "c1")
+    world.pipeline.score_job("j1")
+    assert "Hidden text found and ignored: Yes." in world.llm.prompts[-1]
+    assert INJECTION not in world.llm.prompts[-1]
+
+
+@pytest.mark.parametrize("old", [None, {"version": "0"}, {"broken": True}])
+@pytest.mark.parametrize("scoring", ["score_resume", "score_job"])
+def test_a_missing_or_old_report_is_made_again_without_the_model(
+    world: World, old: dict[str, Any] | None, scoring: str
+) -> None:
+    stored = old if old is None or "broken" in old else make_report(**old).model_dump(mode="json")
+    parsed = profile("triage")
+    row = world.add_file(
+        "r1", hiding_pdf("Did triage daily"), job_id="j1", parsed=parsed, health=stored
+    )
+    world.add_job("j1", ["triage"])
+    target = {"score_resume": "r1", "score_job": "j1"}[scoring]
+    getattr(world.pipeline, scoring)(target)
+    assert row["health"]["version"] == HEALTH_VERSION and row["health"]["hidden_text_removed"]
+    assert "ResumeReply" not in world.llm.schemas
+    assert row["parsed"] == parsed
+    getattr(world.pipeline, scoring)(target)
+    assert len(world.db.downloads) == 1  # a current report is kept
+
+
+def test_scores_do_not_wait_for_a_report_that_cannot_be_made(world: World) -> None:
+    world.add_file("r1", b"no pdf", job_id="j1", parsed=profile("triage"))
+    world.add_job("j1", ["triage"])
+    world.pipeline.score_job("j1")
+    assert world.matches()["r1", "j1"]["score"] == 100
 
 
 def test_the_same_file_is_parsed_only_once(world: World) -> None:

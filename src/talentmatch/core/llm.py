@@ -17,7 +17,13 @@ from groq.types.chat import ChatCompletion
 from pydantic import BaseModel, ValidationError
 
 from talentmatch.config import get_settings
-from talentmatch.core.models import CandidateProfile, JobRubric, MatchedSkill, MatchResult
+from talentmatch.core.models import (
+    CandidateProfile,
+    HealthReport,
+    JobRubric,
+    MatchedSkill,
+    MatchResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +76,8 @@ sentences, 60 words at most.
   that the candidate has the job's skill.
 - If the degree is still being studied, say so. Never call it finished.
 - Nobody has checked the deal-breakers. If you mention one, say it needs checking.
+- You may mention a "Yes" under "File checks", or skills that are only listed, in one plain clause,
+  such as "Hidden text was found and ignored". Never accuse anyone or guess at a reason.
 - Do not state a score. Say "the candidate" or "they", never he or she."""
 
 TIP_PROMPT = """You write one-line tips that help a candidate improve their CV for a job.
@@ -115,6 +123,14 @@ class JobMatch:
 
     rubric: JobRubric
     result: MatchResult
+
+
+@dataclass(frozen=True)
+class ReviewedMatch:
+    """What a verdict is written from. `health` is None if the file has no report yet."""
+
+    result: MatchResult
+    health: HealthReport | None = None
 
 
 class LLM:
@@ -225,8 +241,10 @@ def _retry_after(response: httpx.Response) -> float | None:
     return seconds if seconds >= 0 else None
 
 
-def write_verdicts(rubric: JobRubric, items: Mapping[str, MatchResult], llm: LLM) -> dict[str, str]:
-    """Explain each result to the recruiter, in one call. `items` maps a resume id to its result.
+def write_verdicts(
+    rubric: JobRubric, items: Mapping[str, ReviewedMatch], llm: LLM
+) -> dict[str, str]:
+    """Explain each result to the recruiter, in one call. `items` maps a resume id to its match.
 
     Always returns a text for every item: a template stands in for whatever the model misses.
     """
@@ -235,14 +253,14 @@ def write_verdicts(rubric: JobRubric, items: Mapping[str, MatchResult], llm: LLM
         f"Deal-breakers: {_names(rubric.deal_breakers)}",
     ]
     parts = [wrap_untrusted("job", "\n".join(job))]
-    for number, result in enumerate(items.values(), start=1):
-        parts.append(f"Candidate {number}\n{_verdict_facts(rubric, result)}")
+    for number, item in enumerate(items.values(), start=1):
+        parts.append(f"Candidate {number}\n{_verdict_facts(rubric, item)}")
     system = VERDICT_PROMPT.format(untrusted_text_rule=UNTRUSTED_TEXT_RULE)
     notes = _ask_for_notes(system, parts, llm) if items else {}
     return {
-        resume_id: _checked(notes.get(number), result, MAX_VERDICT_CHARACTERS)
-        or verdict_template(rubric, result)
-        for number, (resume_id, result) in enumerate(items.items(), start=1)
+        resume_id: _checked(notes.get(number), item.result, MAX_VERDICT_CHARACTERS)
+        or verdict_template(rubric, item)
+        for number, (resume_id, item) in enumerate(items.items(), start=1)
     }
 
 
@@ -280,8 +298,9 @@ def write_tips(
     }
 
 
-def verdict_template(rubric: JobRubric, result: MatchResult) -> str:
+def verdict_template(rubric: JobRubric, item: ReviewedMatch) -> str:
     """Say what the numbers say, without a model."""
+    result = item.result
     fit = {"Apply": "Strong", "Stretch": "Partial", "Skip": "Weak"}[result.label]
     must = len(rubric.must_have_skills)
     missing = result.missing_must_have
@@ -298,7 +317,30 @@ def verdict_template(rubric: JobRubric, result: MatchResult) -> str:
         sentences.append("Education is below the level the job asks for.")
     if result.learning_overlap:
         sentences.append(f"Still learning {_names(result.learning_overlap, 3)}.")
+    notes = _review_notes(item)
+    if notes:
+        sentences.append(f"Please note: {'; '.join(notes)}.")
     return " ".join(sentences)
+
+
+def _review_notes(item: ReviewedMatch) -> list[str]:
+    """State what was found in the file, never what it might mean."""
+    notes = []
+    if item.health and item.health.hidden_text_removed:
+        notes.append("hidden text was found and ignored")
+    if item.health and item.health.injection_suspected:
+        notes.append("some text is addressed to AI screeners")
+    listed = _only_listed(item.result)
+    if listed:
+        total = len(item.result.matched_skills)
+        notes.append(f"{listed} of {total} matched skills are only listed, not shown in use")
+    if item.health and item.health.parse_confidence == "low":
+        notes.append("the file is hard to read, so check it by hand")
+    return notes
+
+
+def _only_listed(result: MatchResult) -> int:
+    return sum(1 for match in result.matched_skills if not match.demonstrated)
 
 
 def tip_template(rubric: JobRubric, result: MatchResult) -> str:
@@ -352,7 +394,8 @@ def _checked(text: str | None, result: MatchResult, max_characters: int) -> str 
     return text if stated <= right else None
 
 
-def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
+def _verdict_facts(rubric: JobRubric, item: ReviewedMatch) -> str:
+    result, health = item.result, item.health
     parts = result.components
     matched = result.matched_skills
     must = [match for match in matched if match.skill in rubric.must_have_skills]
@@ -365,6 +408,8 @@ def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
         f"Degree still being studied: {'yes' if result.education_in_progress else 'no'}.",
         f"Must-haves matched: {_count(must, len(rubric.must_have_skills))}. "
         f"Nice-to-haves matched: {_count(nice, len(rubric.nice_to_have_skills))}.",
+        f"Matched skills only listed, not shown in use: {_only_listed(result)} of {len(matched)}.",
+        *([_health_facts(health)] if health else []),
         wrap_untrusted(
             "resume",
             "\n".join(
@@ -379,6 +424,17 @@ def _verdict_facts(rubric: JobRubric, result: MatchResult) -> str:
         wrap_untrusted("job", "\n".join(_gap_facts(result))),
     ]
     return "\n".join(facts)
+
+
+def _health_facts(health: HealthReport) -> str:
+    def answer(found: bool) -> str:
+        return "Yes" if found else "No"
+
+    return (
+        f"File checks. Hidden text found and ignored: {answer(health.hidden_text_removed)}. "
+        f"Text addressed to AI screeners: {answer(health.injection_suspected)}. "
+        f"Hard to read, needs a check by hand: {answer(health.parse_confidence == 'low')}."
+    )
 
 
 def _proof(match: MatchedSkill) -> str:

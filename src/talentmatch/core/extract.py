@@ -10,6 +10,7 @@ from talentmatch.core.health import (
     ExtractError,
     FileTooLarge,
     FileType,
+    Inspection,
     NoTextFound,
     UnsupportedFile,
     inspect,
@@ -35,6 +36,7 @@ class Extracted:
     page_count: int | None  # None for DOCX, which does not store its page count
     file_type: FileType
     sha256: str
+    inspection: Inspection  # what the health report is made from
 
 
 def extract_text(data: bytes, filename: str) -> Extracted:
@@ -47,4 +49,10 @@ def extract_text(data: bytes, filename: str) -> Extracted:
             if seen.file_type == "pdf"
             else "This Word file has no readable text."
         )
-    return Extracted(seen.text, seen.page_count, seen.file_type, hashlib.sha256(data).hexdigest())
+    return Extracted(
+        text=seen.text,
+        page_count=seen.page_count,
+        file_type=seen.file_type,
+        sha256=hashlib.sha256(data).hexdigest(),
+        inspection=seen,
+    )

@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from test_pipeline import FlatModel, pdf, profile, rubric
 
 from talentmatch.core.embeddings import Embedder
+from talentmatch.core.health import HEALTH_VERSION
 from talentmatch.core.llm import LLMUnavailable
 from talentmatch.core.models import CandidateProfile, JobRubric
 from talentmatch.core.pipeline import Pipeline
@@ -37,7 +38,13 @@ INSERTABLE = {
 }
 DEFAULTS = {
     "jobs": {"is_open": True, "weights": {"skills": 0.5, "experience": 0.3, "education": 0.2}},
-    "resumes": {"candidate_id": None, "job_id": None, "raw_text": None, "parsed": None},
+    "resumes": {
+        "candidate_id": None,
+        "job_id": None,
+        "raw_text": None,
+        "parsed": None,
+        "health": None,
+    },
     "applications": {},
 }
 
@@ -203,9 +210,12 @@ def test_a_run_that_was_cut_short_is_completed(demo: Demo) -> None:
     demo.loader().load()
     row = demo.uploads(BLIND_JD)[0]
     before, row["parsed"] = row["parsed"], None
+    assert row["health"]["version"] == HEALTH_VERSION
+    row["health"] = None
     demo.db.writes.clear()
     demo.loader().load()
     assert row["parsed"] == before
+    assert row["health"]["version"] == HEALTH_VERSION
     assert [table for table, _ in demo.db.writes] == ["resumes"]
 
 

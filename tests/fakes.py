@@ -249,7 +249,7 @@ class MemorySupabase:
         created = (self.now + timedelta(seconds=number)).isoformat()
         row: dict[str, Any] = {"id": f"{table}-{number}", "created_at": created}
         if table == "resumes":
-            row |= {"raw_text": None, "parsed": None, "embedding": None}
+            row |= {"raw_text": None, "parsed": None, "embedding": None, "health": None}
         elif table == "jobs":
             row |= {"is_open": True, "blind_mode": False, "recruiter_id": self.user_id}
         elif table == "matches":

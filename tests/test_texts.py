@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 from fakes import FakeLLM
+from samples import INJECTION, flagged_report, make_report
 
 from talentmatch.core.llm import (
     MAX_TIP_CHARACTERS,
@@ -13,6 +14,7 @@ from talentmatch.core.llm import (
     JobMatch,
     LLMUnavailable,
     NotesReply,
+    ReviewedMatch,
     strict_schema,
     tip_template,
     verdict_template,
@@ -105,7 +107,7 @@ def outside_tags(prompt: str) -> str:
 
 
 def test_five_verdicts_take_one_call_and_go_to_the_right_resumes() -> None:
-    items = {f"id-{n}": result() for n in range(1, 6)}
+    items = {f"id-{n}": ReviewedMatch(result()) for n in range(1, 6)}
     reply = notes(*[f"Text {n}." for n in range(1, 6)])
     reply["notes"].reverse()
     llm = FakeLLM(reply)
@@ -148,7 +150,7 @@ def test_the_verdict_prompt_holds_the_facts_and_keeps_document_text_in_tags() ->
         education_in_progress=True,
     )
     llm = FakeLLM(notes("Fine."))
-    write_verdicts(RUBRIC, {"secret-id": match}, llm)
+    write_verdicts(RUBRIC, {"secret-id": ReviewedMatch(match)}, llm)
     prompt = llm.calls[0].user
     for fact in ("82 of 100", "Apply", "80%", "2 years", "Docker", "Valid nursing licence"):
         assert fact in prompt
@@ -165,7 +167,7 @@ def test_the_verdict_prompt_holds_the_facts_and_keeps_document_text_in_tags() ->
 def test_the_verdict_prompt_tells_must_haves_and_nice_to_haves_apart() -> None:
     match = result(matched_skills=[matched("triage"), matched("Excel")])
     llm = FakeLLM(notes("Fine."))
-    write_verdicts(RUBRIC, {"r": match}, llm)
+    write_verdicts(RUBRIC, {"r": ReviewedMatch(match)}, llm)
     prompt = llm.calls[0].user
     assert "Must-haves matched: 1 of 3. Nice-to-haves matched: 1 of 1." in outside_tags(prompt)
     assert "Has these must-haves: triage\nHas these nice-to-haves: Excel\n" in prompt
@@ -176,15 +178,46 @@ def test_similar_skills_are_always_called_similar() -> None:
         matched_skills=[matched("triage"), matched("wound care", similar_to="First aid")]
     )
     llm = FakeLLM(notes("Fine."))
-    write_verdicts(RUBRIC, {"r": match}, llm)
+    write_verdicts(RUBRIC, {"r": ReviewedMatch(match)}, llm)
     prompt = llm.calls[0].user
     assert "Must-haves matched: 1 of 3, and 1 only by a similar skill. " in outside_tags(prompt)
     assert "Has these must-haves: triage, wound care (similar to First aid)\n" in prompt
     assert '- wound care (similar to First aid): "' in prompt
-    assert verdict_template(RUBRIC, match) == (
+    assert verdict_template(RUBRIC, ReviewedMatch(match)) == (
         "Strong fit (82/100): has 1 of 3 must-haves, and partly wound care (similar to First aid); "
         "missing Docker."
     )
+
+
+def test_a_verdict_gets_the_health_facts_but_not_the_hidden_words() -> None:
+    listed = matched("wound care").model_copy(update={"demonstrated": False})
+    match = result(matched_skills=[matched("triage"), listed])
+    llm = FakeLLM(notes("Fine."))
+    flagged = ReviewedMatch(match, flagged_report(parse_confidence="low"))
+    write_verdicts(RUBRIC, {"r": flagged, "clean": ReviewedMatch(match, make_report())}, llm)
+    prompt = outside_tags(llm.calls[0].user)
+    assert "Matched skills only listed, not shown in use: 1 of 2." in prompt
+    for answer in ("Yes", "No"):
+        assert (
+            f"File checks. Hidden text found and ignored: {answer}. "
+            f"Text addressed to AI screeners: {answer}. "
+            f"Hard to read, needs a check by hand: {answer}." in prompt
+        )
+    assert INJECTION not in llm.calls[0].user
+    assert "Never accuse" in llm.calls[0].system
+
+
+def test_the_verdict_template_states_findings_without_accusing() -> None:
+    listed = matched("triage").model_copy(update={"demonstrated": False})
+    match = result(matched_skills=[listed, matched("wound care")])
+    text = verdict_template(RUBRIC, ReviewedMatch(match, flagged_report(parse_confidence="low")))
+    assert text.endswith(
+        "Please note: hidden text was found and ignored; some text is addressed to AI screeners; "
+        "1 of 2 matched skills are only listed, not shown in use; "
+        "the file is hard to read, so check it by hand."
+    )
+    clean = verdict_template(RUBRIC, ReviewedMatch(result(), make_report()))
+    assert "Please note" not in clean
 
 
 def test_the_tip_prompt_leaves_out_personal_details_and_learning_skills() -> None:
@@ -207,7 +240,7 @@ def test_long_lists_and_quotes_are_cut() -> None:
         missing_nice_to_have=many,
     )
     llm = FakeLLM(notes(*["Fine."] * 5))
-    write_verdicts(RUBRIC, {str(n): match for n in range(5)}, llm)
+    write_verdicts(RUBRIC, {str(n): ReviewedMatch(match) for n in range(5)}, llm)
     assert "and 10 more" in llm.calls[0].user
     assert len(llm.calls[0].user) < 18_000  # about 4,000 tokens
 
@@ -221,7 +254,7 @@ def test_the_reply_has_no_place_for_a_score_label_or_weight() -> None:
     "reply", [LLMUnavailable("down"), notes(), notes(""), {"notes": [{"item": 7, "text": "Hi."}]}]
 )
 def test_missing_texts_come_from_templates(reply: dict[str, Any] | Exception) -> None:
-    assert write_verdicts(RUBRIC, {"r": result()}, FakeLLM(reply)) == {
+    assert write_verdicts(RUBRIC, {"r": ReviewedMatch(result())}, FakeLLM(reply)) == {
         "r": "Strong fit (82/100): has 2 of 3 must-haves; missing Docker."
     }
     assert write_tips(PROFILE, {"j": JobMatch(RUBRIC, result())}, FakeLLM(reply)) == {
@@ -243,9 +276,9 @@ def test_missing_texts_come_from_templates(reply: dict[str, Any] | Exception) ->
     ],
 )
 def test_a_text_with_another_score_or_too_long_is_replaced(text: str, kept: bool) -> None:
-    verdict = write_verdicts(RUBRIC, {"r": result()}, FakeLLM(notes(text)))["r"]
+    verdict = write_verdicts(RUBRIC, {"r": ReviewedMatch(result())}, FakeLLM(notes(text)))["r"]
     assert (verdict == text) is kept
-    assert kept or verdict == verdict_template(RUBRIC, result())
+    assert kept or verdict == verdict_template(RUBRIC, ReviewedMatch(result()))
 
 
 def test_a_tip_over_140_characters_is_replaced() -> None:
@@ -262,7 +295,7 @@ def test_the_verdict_template_names_every_gap() -> None:
         missing_must_have=["triage", "wound care", "Docker"],
         learning_overlap=["Docker"],
     )
-    assert verdict_template(RUBRIC, match) == (
+    assert verdict_template(RUBRIC, ReviewedMatch(match)) == (
         "Partial fit (74/100): has 0 of 3 must-haves; missing triage, wound care, Docker. "
         "Less experience than the 2 years the job asks for. "
         "Education is below the level the job asks for. Still learning Docker."

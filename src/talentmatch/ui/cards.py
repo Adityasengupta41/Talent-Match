@@ -6,8 +6,16 @@ Every text comes from a CV, a job or a model, so each one is escaped here before
 from collections.abc import Iterable, Sequence
 from html import escape
 
-from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence, MatchedSkill
-from talentmatch.core.scoring import years_of_experience
+from talentmatch.core.models import (
+    CandidateProfile,
+    EducationLevel,
+    Evidence,
+    HealthCheck,
+    HealthReport,
+    MatchedSkill,
+    ParseConfidence,
+)
+from talentmatch.core.scoring import is_demonstrated, years_of_experience
 from talentmatch.db.data import Candidate, MyJob
 from talentmatch.ui.job_list import RankedJob
 from talentmatch.ui.results import display_name, source_name
@@ -20,6 +28,7 @@ EDUCATION_NAMES = {
     EducationLevel.MASTER: "Master's degree",
     EducationLevel.PHD: "PhD",
 }
+REVIEW_MANUALLY = "Review manually: our parser may have misread this CV"
 
 
 def chip(label: str, kind: str = "plain") -> str:
@@ -66,6 +75,62 @@ def profile_card(profile: CandidateProfile) -> str:
     )
 
 
+def health_card(report: HealthReport, profile: CandidateProfile) -> str:
+    """Tell a candidate what software may misread in their CV, and how to repair it."""
+    problems = [check for check in report.checks if check.status != "ok"]
+    items = "".join(map(_health_problem, problems)) or "<p>No problems found.</p>"
+    listed = [
+        evidence_chip(skill.name, skill.evidence, "nice")
+        for skill in profile.skills
+        if not skill.learning and not is_demonstrated(skill)
+    ]
+    return (
+        f'<div class="card"><h3>Resume health</h3>{confidence_badge(report.parse_confidence)}'
+        f"{items}"
+        f"{chip_row('Listed, not demonstrated: show it in a project or job', listed)}</div>"
+    )
+
+
+def _health_problem(check: HealthCheck) -> str:
+    mark = "✖" if check.status == "fail" else "⚠"
+    unused = ""
+    if check.id == "hidden_text":
+        unused = "<p>Your profile and your scores do not use this text:</p>"
+    fix = f"<p><strong>Fix:</strong> {escape(check.fix)}</p>" if check.fix else ""
+    return (
+        f'<div class="check check-{check.status}"><strong>{mark} {escape(check.title)}</strong>'
+        f"<p>{escape(check.detail)}</p>{unused}{_samples(check)}{fix}</div>"
+    )
+
+
+def _samples(check: HealthCheck) -> str:
+    return "".join(f'<div class="quote">“{escape(sample)}”</div>' for sample in check.samples)
+
+
+def confidence_badge(confidence: ParseConfidence) -> str:
+    return f'<span class="badge-{confidence}">Parse confidence: {confidence}</span>'
+
+
+def review_flags(report: HealthReport | None) -> str:
+    """Show a recruiter what was found in a CV file: badges, the text itself, and a warning."""
+    if report is None:
+        return ""
+    badges, samples = [confidence_badge(report.parse_confidence)], ""
+    if report.hidden_text_removed:
+        badges.append('<span class="badge-warn">⚠ Hidden text removed</span>')
+    if report.injection_suspected:
+        badges.append('<span class="badge-warn">⚠ Text aimed at AI screeners</span>')
+    for check in report.checks:
+        if check.id in ("hidden_text", "prompt_injection") and check.samples:
+            samples += f"<p>{escape(check.title)}</p>{_samples(check)}"
+    if samples:
+        samples = f'<details class="chip"><summary>Show the text</summary>{samples}</details>'
+    warning = ""
+    if report.parse_confidence == "low":
+        warning = f'<div class="note">{REVIEW_MANUALLY}</div>'
+    return f'<div class="chips">{"".join(badges)}{samples}</div>{warning}'
+
+
 def job_card(item: RankedJob) -> str:
     job, match = item.job, item.match
     place = " · ".join(part for part in (job.company, job.location) if part)
@@ -88,12 +153,14 @@ def card_head(title: str, subtitle: str, score: float, label: str, tag: str = ""
     )
 
 
-def matched_row(matches: Iterable[MatchedSkill]) -> str:
+def matched_row(matches: Iterable[MatchedSkill], mark_listed: bool = False) -> str:
     chips = []
     for match in matches:
-        similar = f" · similar to {match.similar_to}" if match.similar_to else ""
+        label = match.skill + (f" · similar to {match.similar_to}" if match.similar_to else "")
+        if mark_listed and not match.demonstrated:
+            label += " · listed only"
         evidence = Evidence(quote=match.quote, section=match.section)
-        chips.append(evidence_chip(match.skill + similar, [evidence], "good"))
+        chips.append(evidence_chip(label, [evidence], "good"))
     return chip_row("Matched skills (click one to see the proof)", chips, "None yet")
 
 
@@ -134,7 +201,7 @@ def candidate_card(candidate: Candidate, place: int) -> str:
         penalty = f'<div class="muted">Must-have gaps lower the score by {cut}.</div>'
     verdict = f'<div class="note">{escape(candidate.verdict)}</div>' if candidate.verdict else ""
     return (
-        f'{head}{verdict}<div class="bars">{bars}</div>{penalty}'
+        f'{head}{review_flags(candidate.health)}{verdict}<div class="bars">{bars}</div>{penalty}'
         f"{missing_rows(candidate.missing_must_have, candidate.missing_nice_to_have)}"
-        f"{matched_row(candidate.matched_skills)}"
+        f"{matched_row(candidate.matched_skills, mark_listed=True)}"
     )
