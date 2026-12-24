@@ -1,6 +1,7 @@
 import hashlib
 import random
 import re
+import time
 import uuid
 from datetime import date
 
@@ -70,6 +71,78 @@ def person(**changes: object) -> PersonalInfo:
 )
 def test_identity_is_hidden(text: str, expected: str) -> None:
     assert scrub(text, ASHA) == expected
+
+
+@pytest.mark.parametrize(
+    ("college", "text", "expected"),
+    [
+        (
+            "IIT Bombay, Mumbai",
+            "Research intern at IIT Bombay, trained models in PyTorch",
+            "Research intern at [hidden], trained models in PyTorch",
+        ),
+        (
+            "KIIT University, Bhubaneswar",
+            "Led the KIIT robotics club",
+            "Led the [hidden] robotics club",
+        ),
+        (
+            "Kalinga Institute of Industrial Technology, Bhubaneswar",
+            "Python workshop at KIIT",
+            "Python workshop at [hidden]",
+        ),
+        # The town stays, because the initials alone do not say that it belongs to the college.
+        (
+            "Indian Institute of Technology Bombay",
+            "Research at IIT Bombay",
+            "Research at [hidden] Bombay",
+        ),
+        ("St. Xavier's College, Kolkata", "Fest at St Xavier’s College", "Fest at [hidden]"),
+    ],
+)
+def test_a_college_is_hidden_by_its_short_names_too(college: str, text: str, expected: str) -> None:
+    assert scrub(text, person(colleges=[college])) == expected
+
+
+@pytest.mark.parametrize(
+    ("college", "text"),
+    [
+        # Its initials are "ANDS", and "AND" without the last word.
+        ("American National Dental School", "Triage and charting"),
+        ("KIIT University, Bhubaneswar", "Built a kiit in Python"),
+        ("HILL COLLEGE OF NURSING, PUNE", "Nursing care of 20 patients"),
+    ],
+)
+def test_ordinary_words_that_spell_a_short_name_stay(college: str, text: str) -> None:
+    assert scrub(text, person(colleges=[college])) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("React demo at asharao.vercel.app.", "React demo at [hidden]."),
+        ("Code: github.com/asha_rao/app, in Go", "Code: [hidden], in Go"),
+        ("Code: github.com/night-owl/app, in Go", "Code: [hidden], in Go"),
+        ("Shop at www2.asharao.vercel.app/shop, in Go", "Shop at [hidden], in Go"),
+        ("Portfolio of asha_rao in React", "Portfolio of [hidden] in React"),
+        ("AshaDeviRao, React", "[hidden], React"),
+    ],
+)
+def test_addresses_and_handles_the_parse_did_not_list_are_hidden(text: str, expected: str) -> None:
+    assert scrub(text, person(name="Asha Devi Rao")) == expected
+
+
+@pytest.mark.parametrize("piece", ["a.", "a-", "a/", "a@", "asha_", "www."])
+def test_a_crafted_line_cannot_stall_the_search(piece: str) -> None:
+    line = piece * (9_000 // len(piece))
+    started = time.perf_counter()
+    scrub(line, person(name="Asha Devi Rao"))
+    assert time.perf_counter() - started < 0.5
+
+
+def test_tools_that_look_like_addresses_stay() -> None:
+    text = "Node.js/Express, ASP.NET/C#, socket.io, CI/CD"
+    assert scrub(text, ASHA) == text
 
 
 @pytest.mark.parametrize(
@@ -220,6 +293,12 @@ def test_redaction_never_turns_a_sentence_into_a_list_or_back() -> None:
     choose = random.Random(0)
     pieces = ["Asha", "Asha Devi Rao", "Hill College of Nursing (HCN), Pune", "IIT Madras", "she"]
     pieces += ["asha.rao@example.com", "+91 98765 43210", "https://www.linkedin.com/in/asha-rao"]
+    pieces += [
+        "asharao.vercel.app",
+        "github.com/asha_rao/app",
+        "https://night-owl.example/a",
+        "IIT",
+    ]
     pieces += ["Python", "SQL", "wound care", "ran the ward every day", "her", "Tools:"]
     changed = 0
     for _ in range(3000):

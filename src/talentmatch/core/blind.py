@@ -28,6 +28,16 @@ PHONE_GAP = r"[\s().\-\u2010-\u2015]*"
 INSTITUTION = re.compile(
     r"\b(?:college|university|institute|school|academy|polytechnic)\b", re.IGNORECASE
 )
+# "IIT" in "IIT Bombay".
+ACRONYM = re.compile(r"\b[A-Z]{3,}\b")
+# Addresses that may lead to a person. A bare "Node.js" or "socket.io" is a tool and stays.
+# They match from the start of an address only, or a crafted line could stall the search.
+WEB_ADDRESS = (
+    r"(?:https?://|www\.)[^\s,;)]*[^\s,;).]"
+    r"|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:com|org|in|io|dev|app|me)/[^\s,;)]*[^\s,;).]"
+    r"|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:github\.io|gitlab\.io|vercel\.app|netlify\.app|onrender\.com|streamlit\.app"
+    r"|herokuapp\.com|web\.app|wordpress\.com|blogspot\.com|medium\.com)"
+)
 
 # What is_list_quote() counts: words, and the marks between list items. Hiding keeps them all.
 _WORD_OF_A_LIST = re.compile(r"[^\s,;|·•:]+")
@@ -138,13 +148,33 @@ def _hide(text: str, personal: PersonalInfo) -> str:
 def _identity_patterns(personal: PersonalInfo) -> list[str]:
     patterns = [_phrase(personal.email)] if personal.email else []
     patterns += [_link(link) for link in personal.links if re.search(r"[./@]", link)]
+    # A CV may hold more addresses than the parse listed as contact details.
+    patterns.append(WEB_ADDRESS)
     patterns += _phones(personal.phone or "")
     colleges = {form for college in personal.colleges for form in _college_forms(college)}
-    patterns += [_phrase(college) for college in sorted(colleges, key=len, reverse=True)]
+    patterns += [_college(college) for college in sorted(colleges, key=len, reverse=True)]
+    acronyms = {short for college in personal.colleges for short in _acronyms(college)}
+    # Capitals only, so that no ordinary word is hidden.
+    patterns += [f"(?-i:{short})" for short in sorted(acronyms, key=len, reverse=True)]
     name = personal.name or ""
     parts = [part for part in re.split(r"[\s.,\-]+", name) if len(part) >= MIN_NAME_PART]
+    patterns += _handles(parts)
     patterns += [_phrase(item) for item in (name, *sorted(parts, key=len, reverse=True))]
     return [pattern for pattern in patterns if pattern]
+
+
+def _handles(name_parts: list[str]) -> list[str]:
+    """Match a name written as one word, and the address around it: "asha_rao", "asharao.dev"."""
+    if len(name_parts) < 2:
+        return []
+    spellings = {tuple(name_parts), (name_parts[0], name_parts[-1])}
+    joined = "|".join(r"[._-]?".join(map(re.escape, parts)) for parts in sorted(spellings))
+    return [rf"(?<![\w./@+-])[\w./@+-]*(?:{joined})(?:[\w./@+-]*\w)?"]
+
+
+def _college(form: str) -> str:
+    """Match a college with either kind of apostrophe, and with or without its dots."""
+    return re.sub(r"['’]", "['’]?", _phrase(form)).replace(r"\.", r"\.?")
 
 
 def _phrase(text: str) -> str:
@@ -177,9 +207,22 @@ def _college_forms(college: str) -> list[str]:
     short_forms = re.findall(r"\(([^()]+)\)", college)
     full = " ".join(re.sub(r"\([^()]*\)", " ", college).split())
     parts = [part.strip() for part in full.split(",")]
-    institutions = [part for part in parts if INSTITUTION.search(part)]
+    institutions = [part for part in parts if INSTITUTION.search(part) or ACRONYM.search(part)]
     forms = [college.strip(), full, *short_forms, *institutions]
     return [form for form in forms if re.search(r"\w{2}", form)]
+
+
+def _acronyms(college: str) -> set[str]:
+    """Return "KIIT" for "KIIT University" and for "Kalinga Institute of Industrial Technology"."""
+    if college.isupper():
+        return set()  # every word would look like an acronym
+    found = set(ACRONYM.findall(college))
+    for part in college.split(","):
+        if INSTITUTION.search(part):
+            initials = "".join(re.findall(r"\b[A-Z](?=[a-z])", part))
+            # The last word may be the town: "IIT" for "Indian Institute of Technology Bombay".
+            found |= {short for short in (initials, initials[:-1]) if len(short) >= 3}
+    return found
 
 
 def _neutral(match: re.Match[str]) -> str:
