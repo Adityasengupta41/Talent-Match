@@ -1,0 +1,68 @@
+import pytest
+from pydantic import ValidationError
+
+from talentmatch.core.models import (
+    CandidateProfile,
+    EducationLevel,
+    Evidence,
+    PersonalInfo,
+    Skill,
+    Weights,
+)
+
+
+def test_default_weights() -> None:
+    assert Weights().model_dump() == {"skills": 0.5, "experience": 0.3, "education": 0.2}
+
+
+def test_weights_are_normalised_and_survive_saving() -> None:
+    weights = Weights(skills=3, experience=2, education=2)
+    assert weights.skills == pytest.approx(3 / 7)
+    assert sum(weights.model_dump().values()) == pytest.approx(1.0)
+    assert Weights.model_validate_json(weights.model_dump_json()) == weights
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"skills": 0, "experience": 0, "education": 0},
+        {"skills": -1, "experience": 1, "education": 1},
+        {"skills": float("nan")},
+        {"skills": float("inf")},
+    ],
+)
+def test_unusable_weights_are_refused(values: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        Weights(**values)
+
+
+def test_weights_cannot_be_changed_afterwards() -> None:
+    with pytest.raises(ValidationError):
+        Weights().skills = 0.9
+
+
+def test_education_levels_are_ordered() -> None:
+    assert list(EducationLevel) == sorted(EducationLevel)
+    assert EducationLevel.DIPLOMA < EducationLevel.BACHELOR < EducationLevel.PHD
+
+
+def test_profile_survives_saving_and_keeps_personal_details_apart() -> None:
+    profile = CandidateProfile(
+        personal=PersonalInfo(
+            name="Asha Rao", email=None, phone=None, links=[], location=None, colleges=["KIIT"]
+        ),
+        skills=[Skill(name="SQL", evidence=[Evidence(quote="Wrote SQL", section="projects")])],
+        total_years_experience=0,
+        education_level=EducationLevel.BACHELOR,
+        titles=[],
+        summary="A student.",
+    )
+    assert CandidateProfile.model_validate_json(profile.model_dump_json()) == profile
+    blind = profile.model_dump_json(exclude={"personal"})
+    assert "Asha" not in blind
+    assert "KIIT" not in blind
+
+
+def test_unknown_section_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        Evidence(quote="Wrote SQL", section="hobbies")
