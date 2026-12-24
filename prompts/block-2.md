@@ -100,7 +100,7 @@ Add `MatchResult` (score, label, component scores, must-have multiplier, matched
 **First, two small follow-ups from Step 2.2** (part of this step's commit):
 
 - **Section labels.** The model sometimes labels a course list ("Courses: Python, Advanced Python, OOP") as `projects`. Add `courses` and `certifications` to the `Evidence.section` choices and describe each in the parse prompt. Also, in code, treat a quote that is mostly a comma-separated list of short items as list evidence (like `skills`), whatever section the model gave it. Test both.
-- **Steadier parsing.** The skill list varies between calls on the same resume. Set temperature to 0 for both parse calls (check how the installed `groq` package takes it for `GROQ_MODEL`). Results are cached per file hash anyway; this just makes the first result more repeatable.
+- **Complete, steadier skill lists.** Both parse calls already use `temperature=0`. Tighten the parse prompt so every item in a skills, tools or courses list becomes its own skill: one skill per comma-separated item, with the shared line as each one's quote. Then parse one real resume twice with the final prompt and show both skill lists side by side, with the differences highlighted.
 
 **`core/embeddings.py`.**
 
@@ -111,7 +111,14 @@ Add `MatchResult` (score, label, component scores, must-have multiplier, matched
 
 **`core/scoring.py`.** All numbers and labels live here, with every constant in one `ScoringConfig` at the top and a `SCORING_VERSION` string.
 
-- **Skills:** for each rubric skill, find the candidate skill with the highest cosine similarity. Matched if it reaches the threshold. Must-haves count double: `(2·matched_must + matched_nice) / (2·n_must + n_nice)`. If the rubric lists no skills, the component is 1.0 and the breakdown says so.
+- **Skills:** `parse_job` returns, in its one call, 4 to 6 aliases where they exist (for an ability or field, specific tools first) and an `is_tool` flag per rubric skill. For a one-word tool (Tableau, Docker, C++), code drops and logs every multi-word alias that neither contains the tool's name nor is abbreviated by it ("data visualization" goes; "Tableau Desktop" and "Amazon Web Services" for AWS stay). The rest are stored in `JobRubric.skill_aliases`. Each rubric skill then takes the first rule that finds a candidate skill:
+  1. **exact:** same name after normalising. "Retrieval-Augmented Generation (RAG)" also counts as either half.
+  2. **alias:** any alias, compared the same way. Aliases never match by similarity.
+  3. **phrase:** cosine similarity of the job's own wording with a candidate skill is at least 0.75. Only when both have 2+ words after normalising, so one-word names never match by similarity.
+
+  One normalisation serves every name comparison. It ignores case, spaces, dashes, slashes and end punctuation, then drops generic words at the end (development, programming, database(s), language, framework, library, tools, software) and one vendor name at the start (Adobe, Microsoft, Google, Amazon, Apache, Oracle), but never the last word left. So "SQL databases" = SQL and "Adobe Photoshop" = Photoshop.
+
+  `matched_skills` records the method, the alias used and, for a phrase, the similarity. Must-haves count double: `(2·matched_must + matched_nice) / (2·n_must + n_nice)`. If the rubric lists no skills, the component is 1.0 and the breakdown says so.
 - **Experience:** `min(candidate_years / required_years, 1)`, or 1 when nothing is required.
 - **Education:** 1 if met, 0.5 if one level below, otherwise 0. 1 when nothing is required.
 - **Score:** `100 × (weights · components) × 0.75 ^ (number of missing must-haves)`, rounded to 2 decimals.

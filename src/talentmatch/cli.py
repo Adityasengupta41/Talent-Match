@@ -3,20 +3,18 @@
 import argparse
 import time
 from collections.abc import Callable, Iterable, Sequence
-from typing import Protocol
 
 import httpx
 from groq import Groq, GroqError
 from supabase import PostgrestAPIError, StorageException, SupabaseException
 
 from talentmatch.config import (
-    EMBEDDING_CACHE_DIR,
     EMBEDDING_DIMENSIONS,
-    EMBEDDING_MODEL,
     Settings,
     SettingsError,
     get_settings,
 )
+from talentmatch.core.embeddings import EmbeddingModel, load_embedding_model
 from talentmatch.db.admin import RESUME_BUCKET, AdminRepo, get_admin_repo
 
 TIMEOUT_SECONDS = 20
@@ -26,10 +24,6 @@ Check = tuple[str, Callable[[], str]]
 
 class CheckFailed(Exception):
     """A doctor check got an answer, but not the one the app needs."""
-
-
-class EmbeddingModel(Protocol):
-    def embed(self, documents: list[str]) -> Iterable[Sequence[float]]: ...
 
 
 # ValueError covers unreadable JSON, unexpected reply shapes and fastembed download failures.
@@ -84,13 +78,6 @@ def check_embeddings(load_model: Callable[[], EmbeddingModel]) -> str:
     if len(vector) != EMBEDDING_DIMENSIONS:
         raise CheckFailed(f"got {len(vector)} numbers, expected {EMBEDDING_DIMENSIONS}")
     return f"{len(vector)} numbers, model loaded in {load_seconds:.1f} s"
-
-
-def load_embedding_model() -> EmbeddingModel:
-    # Imported here because it pulls in onnxruntime, which other commands do not need.
-    from fastembed import TextEmbedding
-
-    return TextEmbedding(EMBEDDING_MODEL, cache_dir=str(EMBEDDING_CACHE_DIR))
 
 
 def secret_values(settings: Settings) -> list[str]:

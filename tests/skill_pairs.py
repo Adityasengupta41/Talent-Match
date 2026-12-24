@@ -1,0 +1,535 @@
+"""Skill pairs for calibrating the match rules, from many fields of work."""
+
+# Each pair is (what the candidate has, what the job asks for).
+SHOULD_MATCH = [
+    ("PyTorch", "deep learning frameworks"),
+    ("bookkeeping", "accounts management"),
+    ("patient care", "nursing care"),
+    ("SQL", "relational databases"),
+    ("React", "front-end development"),
+    ("Excel", "spreadsheets"),
+    ("customer service", "client support"),
+    ("recruitment", "talent acquisition"),
+    ("Object-Oriented Programming", "OOP"),
+    ("wound care", "wound dressing"),
+    ("lesson planning", "curriculum design"),
+    ("cold calling", "telephone sales"),
+    ("Photoshop", "photo editing"),
+    ("machine learning", "predictive modelling"),
+    ("food safety", "kitchen hygiene"),
+]
+
+# The last three are near misses: close in words or field, but different skills.
+SHOULD_NOT_MATCH = [
+    ("PyTorch", "cold calling"),
+    ("Excel", "wound dressing"),
+    ("bookkeeping", "patient care"),
+    ("SQL", "public speaking"),
+    ("welding", "payroll"),
+    ("lesson planning", "network security"),
+    ("React", "nursing care"),
+    ("Photoshop", "contract law"),
+    ("machine learning", "food safety"),
+    ("recruitment", "plumbing"),
+    ("Python", "event planning"),
+    ("customer service", "circuit design"),
+    ("Java", "JavaScript"),
+    ("patient care", "childcare"),
+    ("web design", "interior design"),
+]
+
+# One CV against skills it does not show. A job skill takes the best of all the CV's skills, so
+# false matches are far more likely here than in single pairs.
+CV_SKILLS = [
+    "Python",
+    "Pandas",
+    "Data Cleaning",
+    "Data Visualization",
+    "Machine Learning",
+    "Feature Engineering",
+    "Object-Oriented Programming",
+    "Logging",
+    "Multiprocessing",
+    "Flask",
+    "GitHub",
+]
+UNRELATED_TO_CV = [
+    "wound care",
+    "payroll",
+    "bookkeeping",
+    "welding",
+    "contract law",
+    "cold calling",
+    "food safety",
+    "lesson planning",
+    "plumbing",
+    "recruitment",
+    "phlebotomy",
+    "tax filing",
+    "event planning",
+    "negotiation",
+    "interior design",
+    "copywriting",
+    "inventory management",
+]
+
+TOOLS_NOT_IN_CV = [
+    "Docker",
+    "Kubernetes",
+    "AWS",
+    "Java",
+    "JavaScript",
+    "React",
+    "TensorFlow",
+    "SQL",
+    "Tableau",
+    "Linux",
+    "Cybersecurity",
+    "C++",
+    "Power BI",
+    "Spark",
+    "Android development",
+    "Computer vision",
+]
+
+# The skills of one real parse_job reply, before parse_job drops aliases that may be broader, such
+# as "data visualization" for Tableau. The calibration test runs that clean-up on them.
+# Job skills that are the candidate's half of a pair above were left out of that call, because
+# seeing "bookkeeping" next to "accounts management" would have given the model the answer.
+JOB_SKILLS = [
+    {
+        "name": "deep learning frameworks",
+        "is_tool": False,
+        "aliases": ["TensorFlow", "PyTorch", "Keras", "MXNet", "Caffe"],
+    },
+    {
+        "name": "accounts management",
+        "is_tool": False,
+        "aliases": [
+            "account administration",
+            "client account handling",
+            "account oversight",
+            "account coordination",
+            "account supervision",
+        ],
+    },
+    {
+        "name": "nursing care",
+        "is_tool": False,
+        "aliases": [
+            "patient care",
+            "clinical care",
+            "healthcare assistance",
+            "medical care",
+            "nurse duties",
+        ],
+    },
+    {
+        "name": "relational databases",
+        "is_tool": False,
+        "aliases": ["SQL databases", "MySQL", "PostgreSQL", "Oracle DB", "Microsoft SQL Server"],
+    },
+    {
+        "name": "front-end development",
+        "is_tool": False,
+        "aliases": [
+            "UI development",
+            "client-side development",
+            "web UI coding",
+            "HTML/CSS/JS",
+            "React development",
+        ],
+    },
+    {
+        "name": "spreadsheets",
+        "is_tool": False,
+        "aliases": [
+            "Excel",
+            "Google Sheets",
+            "LibreOffice Calc",
+            "Numbers",
+            "spreadsheet modeling",
+        ],
+    },
+    {
+        "name": "client support",
+        "is_tool": False,
+        "aliases": [
+            "customer support",
+            "client service",
+            "help desk",
+            "technical support",
+            "customer assistance",
+        ],
+    },
+    {
+        "name": "talent acquisition",
+        "is_tool": False,
+        "aliases": ["recruiting", "hiring", "candidate sourcing", "recruitment", "staffing"],
+    },
+    {
+        "name": "OOP",
+        "is_tool": False,
+        "aliases": [
+            "object-oriented programming",
+            "OO programming",
+            "OOP concepts",
+            "class-based design",
+            "inheritance",
+        ],
+    },
+    {
+        "name": "wound dressing",
+        "is_tool": False,
+        "aliases": [
+            "wound care",
+            "bandaging",
+            "injury dressing",
+            "medical dressing",
+            "wound management",
+        ],
+    },
+    {
+        "name": "curriculum design",
+        "is_tool": False,
+        "aliases": [
+            "instructional design",
+            "course development",
+            "lesson planning",
+            "educational design",
+            "training program design",
+        ],
+    },
+    {
+        "name": "telephone sales",
+        "is_tool": False,
+        "aliases": [
+            "cold calling",
+            "telemarketing",
+            "phone sales",
+            "outbound sales",
+            "voice sales",
+        ],
+    },
+    {
+        "name": "photo editing",
+        "is_tool": False,
+        "aliases": [
+            "image editing",
+            "photo retouching",
+            "graphic editing",
+            "Adobe Photoshop",
+            "Lightroom",
+        ],
+    },
+    {
+        "name": "predictive modelling",
+        "is_tool": False,
+        "aliases": [
+            "forecasting models",
+            "predictive analytics",
+            "statistical modeling",
+            "machine learning models",
+            "regression analysis",
+        ],
+    },
+    {
+        "name": "kitchen hygiene",
+        "is_tool": False,
+        "aliases": [
+            "food safety",
+            "sanitation",
+            "kitchen cleanliness",
+            "health code compliance",
+            "culinary hygiene",
+        ],
+    },
+    {
+        "name": "public speaking",
+        "is_tool": False,
+        "aliases": [
+            "presentation skills",
+            "oratory",
+            "speech delivery",
+            "speaking engagements",
+            "addressing audiences",
+        ],
+    },
+    {
+        "name": "payroll",
+        "is_tool": False,
+        "aliases": [
+            "salary processing",
+            "payroll administration",
+            "payroll management",
+            "compensation processing",
+            "wage calculation",
+        ],
+    },
+    {
+        "name": "network security",
+        "is_tool": False,
+        "aliases": [
+            "cybersecurity",
+            "information security",
+            "network protection",
+            "firewall management",
+            "intrusion detection",
+        ],
+    },
+    {
+        "name": "contract law",
+        "is_tool": False,
+        "aliases": [
+            "legal contracts",
+            "contractual law",
+            "agreement law",
+            "contract compliance",
+            "legal drafting",
+        ],
+    },
+    {
+        "name": "plumbing",
+        "is_tool": False,
+        "aliases": [
+            "pipe fitting",
+            "plumb work",
+            "water system maintenance",
+            "sanitary installation",
+            "pipe repair",
+        ],
+    },
+    {
+        "name": "event planning",
+        "is_tool": False,
+        "aliases": [
+            "event coordination",
+            "event management",
+            "program planning",
+            "logistics planning",
+            "venue organization",
+        ],
+    },
+    {
+        "name": "circuit design",
+        "is_tool": False,
+        "aliases": [
+            "electronic design",
+            "schematic design",
+            "PCB design",
+            "hardware design",
+            "circuit layout",
+        ],
+    },
+    {
+        "name": "JavaScript",
+        "is_tool": True,
+        "aliases": ["JS", "ECMAScript", "Node.js", "Vanilla JS", "JavaScript language"],
+    },
+    {
+        "name": "childcare",
+        "is_tool": False,
+        "aliases": [
+            "early childhood care",
+            "daycare",
+            "child supervision",
+            "preschool care",
+            "babysitting",
+        ],
+    },
+    {
+        "name": "interior design",
+        "is_tool": False,
+        "aliases": [
+            "space planning",
+            "interior decoration",
+            "interior architecture",
+            "room design",
+            "interior styling",
+        ],
+    },
+    {
+        "name": "welding",
+        "is_tool": False,
+        "aliases": ["metal joining", "arc welding", "MIG welding", "TIG welding", "fabrication"],
+    },
+    {
+        "name": "forklift driving",
+        "is_tool": False,
+        "aliases": [
+            "forklift operation",
+            "material handling",
+            "warehouse forklift",
+            "industrial forklift",
+            "forklift certification",
+        ],
+    },
+    {
+        "name": "phlebotomy",
+        "is_tool": False,
+        "aliases": [
+            "blood draw",
+            "venipuncture",
+            "clinical phlebotomy",
+            "blood collection",
+            "phlebotomist duties",
+        ],
+    },
+    {
+        "name": "tax filing",
+        "is_tool": False,
+        "aliases": [
+            "tax preparation",
+            "tax return filing",
+            "tax compliance",
+            "tax reporting",
+            "tax submission",
+        ],
+    },
+    {
+        "name": "negotiation",
+        "is_tool": False,
+        "aliases": ["bargaining", "deal making", "contract negotiation", "mediation", "persuasion"],
+    },
+    {
+        "name": "copywriting",
+        "is_tool": False,
+        "aliases": [
+            "content writing",
+            "marketing copy",
+            "advertising copy",
+            "creative writing",
+            "sales copy",
+        ],
+    },
+    {
+        "name": "inventory management",
+        "is_tool": False,
+        "aliases": [
+            "stock control",
+            "warehouse management",
+            "inventory tracking",
+            "stock management",
+            "supply management",
+        ],
+    },
+    {
+        "name": "Docker",
+        "is_tool": True,
+        "aliases": [
+            "Docker Engine",
+            "Docker containers",
+            "Docker platform",
+            "Docker CLI",
+            "Docker Hub",
+        ],
+    },
+    {
+        "name": "Kubernetes",
+        "is_tool": True,
+        "aliases": [
+            "K8s",
+            "Kubernetes orchestration",
+            "Kubernetes clusters",
+            "Kubernetes platform",
+            "Kubernetes API",
+        ],
+    },
+    {
+        "name": "AWS",
+        "is_tool": True,
+        "aliases": ["Amazon Web Services", "AWS cloud", "AWS platform", "AWS EC2", "AWS S3"],
+    },
+    {
+        "name": "Java",
+        "is_tool": True,
+        "aliases": ["Java SE", "Java programming", "JVM", "Java language", "Java SDK"],
+    },
+    {
+        "name": "TensorFlow",
+        "is_tool": True,
+        "aliases": [
+            "TensorFlow library",
+            "TF",
+            "TensorFlow AI",
+            "TensorFlow framework",
+            "Google TensorFlow",
+        ],
+    },
+    {
+        "name": "Tableau",
+        "is_tool": True,
+        "aliases": [
+            "Tableau Desktop",
+            "Tableau Software",
+            "Tableau BI",
+            "Tableau visualization",
+            "Tableau platform",
+        ],
+    },
+    {
+        "name": "Linux",
+        "is_tool": True,
+        "aliases": [
+            "Linux OS",
+            "GNU/Linux",
+            "Linux kernel",
+            "Linux distribution",
+            "Linux command line",
+        ],
+    },
+    {
+        "name": "Cybersecurity",
+        "is_tool": False,
+        "aliases": [
+            "information security",
+            "IT security",
+            "network security",
+            "cyber defense",
+            "security engineering",
+        ],
+    },
+    {
+        "name": "C++",
+        "is_tool": True,
+        "aliases": ["C plus plus", "C++ language", "C++ programming", "C++11", "C++14"],
+    },
+    {
+        "name": "Power BI",
+        "is_tool": True,
+        "aliases": [
+            "PowerBI",
+            "Microsoft Power BI",
+            "Power BI Desktop",
+            "Power BI service",
+            "Power BI reporting",
+        ],
+    },
+    {
+        "name": "Spark",
+        "is_tool": True,
+        "aliases": ["Apache Spark", "Spark engine", "Spark streaming", "Spark SQL", "Spark MLlib"],
+    },
+    {
+        "name": "Android development",
+        "is_tool": False,
+        "aliases": [
+            "Android app development",
+            "Android SDK",
+            "mobile Android development",
+            "Android programming",
+            "Android Studio",
+        ],
+    },
+    {
+        "name": "Computer vision",
+        "is_tool": False,
+        "aliases": [
+            "image analysis",
+            "visual recognition",
+            "CV",
+            "computer vision algorithms",
+            "machine vision",
+        ],
+    },
+]

@@ -3,8 +3,9 @@
 The model reads and copies. Code decides what to keep.
 """
 
+import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import date
 from typing import Literal
 
@@ -17,16 +18,20 @@ from talentmatch.core.models import (
     Evidence,
     JobRubric,
     PersonalInfo,
+    Section,
     Skill,
 )
 
+logger = logging.getLogger(__name__)
+
 # About 2,250 tokens of English, or three full pages. Together with the instructions and the
-# longest reply, one call then uses about 6,500 of the 8,000 tokens allowed per minute.
+# longest reply, one call then uses about 6,800 of the 8,000 tokens allowed per minute.
 MAX_TEXT_CHARACTERS = 9_000
 
 # The model sometimes shortens a quote with dots, whatever the prompt says.
 ELLIPSIS = re.compile(r"\.{3,}|…")
 MAX_GAP_CHARACTERS = 300
+MAX_ALIASES = 6
 
 EducationName = Literal["none", "high_school", "diploma", "bachelor", "master", "phd"]
 
@@ -35,14 +40,25 @@ RESUME_PROMPT = """You extract facts from a resume. The resume can be from any f
 
 Today is {today}.
 
-- skills: up to 40 skills the resume shows, most important first: tools, methods, languages,
-  licences and professional abilities. Use short common names. List each skill once.
-- evidence: for each skill, 1 or 2 quotes that show it. Copy each quote character for character
-  from one continuous passage of the resume, at most 15 words. Never reword, shorten with dots or
-  join separate passages. Prefer quotes from work experience and projects over a plain skills
-  list. section is the part of the resume the quote comes from.
-- learning: true if the resume shows the skill only as something being learned now, for example
-  under "Currently learning" or "In progress". Otherwise false.
+- skill_lists: one entry for each list of skills or tools and for each list of topics that a
+  course, bootcamp or training covered. Check every section of the resume, in order. A list counts
+  even if it has no heading of its own.
+  line: the whole list, with its heading if it has one, copied character for character, once.
+  items: every comma-separated item in it, in the resume's own wording. Skip no item, never merge
+  items, and never replace them with a group name. At most 60 items over all lists.
+- used_skills: up to 15 skills that the work experience or project text shows in use: tools,
+  methods, languages, licences and professional abilities. If a list has the skill, use the same
+  name as there. Otherwise use a short common name.
+  evidence: 1 or 2 quotes for each skill. Copy each quote character for character from one
+  continuous passage, at most 15 words. Never reword, shorten with dots or join passages.
+- Interests and goals are not skills.
+- section: the part of the resume the line or quote comes from.
+  skills: a list of skills or tools. projects: something the candidate built or did as a project.
+  experience: paid work, internships or volunteering. education: a school, college or degree.
+  courses: a course, bootcamp or training, including the list of topics it covered.
+  certifications: a certificate or licence. summary: the opening profile. other: anything else.
+- learning: true if the resume shows the list or skill only as something being learned now, for
+  example under "Currently learning" or "In progress". Otherwise false.
 - total_years_experience: years of paid professional work, without counting overlaps twice.
   Internships, studies and student projects do not count. 0 for students.
 - education_level: the highest level finished or being studied now.
@@ -60,15 +76,25 @@ JOB_PROMPT = """You extract the requirements from a job description. The job can
 
 - title: the job title.
 - must_have_skills: skills the text requires. nice_to_have_skills: skills it calls optional,
-  preferred or a bonus. If it does not say which, treat a skill as must-have. Use short common
-  names, one skill per entry. Leave out years of experience, degrees and general praise words.
+  preferred or a bonus. If it does not say which, treat a skill as must-have. One skill per
+  entry. Leave out years of experience, degrees and general praise words.
+  name: the skill in the job's own wording, kept short.
+  is_tool: true for a named product, platform, programming language or framework, such as Tableau,
+  Excel, Docker, Linux or C++. false for an ability, method or field, such as spreadsheets,
+  payroll or negotiation.
+  aliases: 4 to 6 other names a resume could use for it, fewer only if no more exist. For an
+  ability or field, first name the specific tools or methods that prove it, the best known first:
+  Premiere Pro, Final Cut Pro and DaVinci Resolve for video editing, QuickBooks, Tally and Xero
+  for accounting software, Excel and Google Sheets for spreadsheets. Then give exact synonyms and
+  abbreviations. Whoever has the alias must have the skill. Never give a broader field, a merely
+  related skill, or a broad word such as programming, software or management.
 - min_years_experience: the lowest number of years asked for, or 0 if none is stated.
 - required_education_level: the lowest level the text accepts, or none if none is stated.
 - location: where the job is, or null if not stated.
 - deal_breakers: conditions that rule a candidate out, such as a licence, work permit or shift
   pattern. Only those the text states as essential.
 
-Never add a requirement the text does not state. Empty lists are fine for a vague text."""
+Aliases aside, never add anything the text does not state. Empty lists are fine for a vague text."""
 
 EMPTY_RUBRIC = JobRubric(
     title="",
@@ -85,9 +111,17 @@ class ParseFailed(Exception):
     """The text could not be parsed. The message is plain and safe to show to a visitor."""
 
 
+class SkillList(BaseModel):
+    line: str
+    section: Section
+    learning: bool
+    items: list[str]
+
+
 class ResumeReply(BaseModel):
     personal: PersonalInfo
-    skills: list[Skill]
+    skill_lists: list[SkillList]  # each line once: a copy per item would overrun the reply limit
+    used_skills: list[Skill]
     total_years_experience: float
     education_level: EducationName
     education_in_progress: bool
@@ -95,10 +129,16 @@ class ResumeReply(BaseModel):
     summary: str
 
 
+class JobSkill(BaseModel):
+    name: str
+    is_tool: bool
+    aliases: list[str]
+
+
 class JobReply(BaseModel):
     title: str
-    must_have_skills: list[str]
-    nice_to_have_skills: list[str]
+    must_have_skills: list[JobSkill]
+    nice_to_have_skills: list[JobSkill]
     min_years_experience: float
     required_education_level: EducationName
     location: str | None
@@ -117,9 +157,11 @@ def parse_resume(text: str, llm: LLM) -> CandidateProfile:
         raise ParseFailed(
             "The resume could not be read right now. Please try again in a few minutes."
         ) from error
+    resume_line = _one_line(text)
+    skills = [*_listed_skills(reply.skill_lists, resume_line), *reply.used_skills]
     return CandidateProfile(
         personal=reply.personal,
-        skills=_proven_skills(reply.skills, text),
+        skills=_proven_skills(skills, resume_line),
         total_years_experience=max(0.0, reply.total_years_experience),
         education_level=_education_level(reply.education_level),
         education_in_progress=reply.education_in_progress,
@@ -140,23 +182,66 @@ def parse_job(text: str, llm: LLM) -> JobRubric:
         raise ParseFailed(
             "The job description could not be read right now. Please try again in a few minutes."
         ) from error
-    must_have = _unique(reply.must_have_skills)
-    must_have_keys = {skill.casefold() for skill in must_have}
-    nice_to_have = _unique(reply.nice_to_have_skills)
+    must_have = _unique(skill.name for skill in reply.must_have_skills)
+    must_have_keys = {name.casefold() for name in must_have}
+    nice_to_have = [
+        name
+        for name in _unique(skill.name for skill in reply.nice_to_have_skills)
+        if name.casefold() not in must_have_keys
+    ]
+    replies = [*reply.must_have_skills, *reply.nice_to_have_skills]
     return JobRubric(
         title=_one_line(reply.title),
         must_have_skills=must_have,
-        nice_to_have_skills=[s for s in nice_to_have if s.casefold() not in must_have_keys],
+        nice_to_have_skills=nice_to_have,
         min_years_experience=max(0.0, reply.min_years_experience),
         required_education_level=_education_level(reply.required_education_level),
         location=_one_line(reply.location or "") or None,
         deal_breakers=_unique(reply.deal_breakers),
+        skill_aliases={name: _aliases(name, replies) for name in must_have + nice_to_have},
     )
 
 
-def _proven_skills(skills: Iterable[Skill], resume_text: str) -> list[Skill]:
+def _aliases(name: str, skills: Iterable[JobSkill]) -> list[str]:
+    """Collect the aliases of every entry with this name, without the name itself or broad ones."""
+    key = name.casefold()
+    entries = [skill for skill in skills if _one_line(skill.name).casefold() == key]
+    aliases = _unique(alias for skill in entries for alias in skill.aliases)
+    others = [alias for alias in aliases if alias.casefold() != key]
+    is_tool = any(skill.is_tool for skill in entries)
+    dropped = [alias for alias in others if is_tool and _may_be_broader(alias, name)]
+    if dropped:
+        logger.info("Dropped aliases of %r that may be broader: %s", name, dropped)
+    return [alias for alias in others if alias not in dropped][:MAX_ALIASES]
+
+
+def _may_be_broader(alias: str, name: str) -> bool:
+    """Doubt a phrase offered for a one-word tool: "data visualization" does not prove Tableau.
+
+    A phrase that holds the tool's name, or that the name abbreviates, is fine: "Tableau Desktop",
+    or "Amazon Web Services" for AWS.
+    """
+    words = alias.casefold().split()
+    if len(name.split()) > 1 or len(words) == 1:
+        return False
+    initials = "".join(re.findall(r"\b\w", alias.casefold()))
+    return name.casefold() not in words and name.casefold() != initials
+
+
+def _listed_skills(lists: Iterable[SkillList], resume_line: str) -> Iterator[Skill]:
+    """Turn each item of a list into its own skill, with the shared line as its quote."""
+    for skill_list in lists:
+        line = _find_quote(skill_list.line, resume_line) or ""
+        for item in skill_list.items:
+            # An item the line does not hold must prove itself. That way a miscopied line does not
+            # lose its items, and a real line does not vouch for an invented one.
+            quote = line if _find_quote(item, line) else item
+            evidence = Evidence(quote=quote, section=skill_list.section)
+            yield Skill(name=item, evidence=[evidence], learning=skill_list.learning)
+
+
+def _proven_skills(skills: Iterable[Skill], resume_line: str) -> list[Skill]:
     """Merge duplicate skills and drop every quote, then every skill, the resume does not back."""
-    resume_line = _one_line(resume_text)
     merged: dict[str, Skill] = {}
     for skill in skills:
         name = _one_line(skill.name)

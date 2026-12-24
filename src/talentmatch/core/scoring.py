@@ -1,0 +1,255 @@
+"""Every number and label the app shows. No network, no database, no language model."""
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from talentmatch.core.embeddings import Embedder
+from talentmatch.core.models import (
+    CandidateProfile,
+    ComponentScores,
+    EducationLevel,
+    Evidence,
+    JobRubric,
+    Label,
+    MatchedSkill,
+    MatchMethod,
+    MatchResult,
+    Skill,
+    Weights,
+)
+
+# Raise this with every change that can alter a result. Stored matches are then scored again.
+SCORING_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class ScoringConfig:
+    # Calibrated in tests/test_calibration.py. Lower values match more synonyms, but also claim
+    # skills the candidate lacks, because each job skill takes the best of all their skills.
+    match_threshold: float = 0.75
+    phrase_min_words: int = 2
+    must_have_weight: int = 2
+    missing_must_have_factor: float = 0.75
+    one_level_below: float = 0.5
+    apply_from: float = 75.0
+    stretch_from: float = 50.0
+    # A quote is a list if it has this many items and this share of its words is in short ones.
+    list_min_items: int = 3
+    list_item_max_words: int = 3
+    list_min_share: float = 0.7
+
+
+CONFIG = ScoringConfig()
+SEPARATORS = re.compile(r"[\s\-\u2010-\u2015_/]+")
+GENERIC_ENDINGS = frozenset(
+    [
+        "development",
+        "programming",
+        "database",
+        "databases",
+        "language",
+        "framework",
+        "library",
+        "tools",
+        "software",
+    ]
+)
+VENDORS = frozenset(["adobe", "microsoft", "google", "amazon", "apache", "oracle"])
+
+
+def score(
+    profile: CandidateProfile, rubric: JobRubric, weights: Weights, embedder: Embedder
+) -> MatchResult:
+    """Score one resume against one job."""
+    wanted = rubric.must_have_skills + rubric.nice_to_have_skills
+    proven = [skill for skill in profile.skills if not skill.learning]
+    learning = [skill for skill in profile.skills if skill.learning]
+    matches = _match(wanted, rubric.skill_aliases, proven, embedder)
+    learning_matches = _match(wanted, rubric.skill_aliases, learning, embedder)
+    missing_must = [skill for skill in rubric.must_have_skills if skill not in matches]
+    missing_nice = [skill for skill in rubric.nice_to_have_skills if skill not in matches]
+
+    components = ComponentScores(
+        skills=_skills_component(rubric, len(missing_must), len(missing_nice)),
+        experience=_experience_component(
+            profile.total_years_experience, rubric.min_years_experience
+        ),
+        education=_education_component(profile.education_level, rubric.required_education_level),
+    )
+    multiplier = CONFIG.missing_must_have_factor ** len(missing_must)
+    weighted = (
+        weights.skills * components.skills
+        + weights.experience * components.experience
+        + weights.education * components.education
+    )
+    total = round(100 * weighted * multiplier, 2)
+    return MatchResult(
+        score=total,
+        label=label_for(total),
+        components=components,
+        must_have_multiplier=multiplier,
+        matched_skills=list(matches.values()),
+        missing_must_have=missing_must,
+        missing_nice_to_have=missing_nice,
+        learning_overlap=[s for s in wanted if s in learning_matches and s not in matches],
+        job_lists_no_skills=not wanted,
+        education_in_progress=profile.education_in_progress,
+        inputs_hash=inputs_hash(profile, rubric, weights),
+    )
+
+
+def label_for(total: float) -> Label:
+    if total >= CONFIG.apply_from:
+        return "Apply"
+    return "Stretch" if total >= CONFIG.stretch_from else "Skip"
+
+
+def inputs_hash(profile: CandidateProfile, rubric: JobRubric, weights: Weights) -> str:
+    """Identify everything a result depends on, so unchanged pairs can be skipped."""
+    inputs = [
+        SCORING_VERSION,
+        *(part.model_dump(mode="json") for part in (profile, rubric, weights)),
+    ]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def _match(
+    wanted: Sequence[str],
+    aliases: Mapping[str, Sequence[str]],
+    skills: Sequence[Skill],
+    embedder: Embedder,
+) -> dict[str, MatchedSkill]:
+    """Map each job skill to a candidate skill: by name, else by alias, else by a similar phrase."""
+    owned = [(spelling, skill) for skill in skills for spelling in _spellings(skill.name)]
+    by_name: dict[str, Skill] = {}
+    for spelling, skill in owned:
+        by_name.setdefault(_normalise(spelling), skill)
+    phrases = [(spelling, skill) for spelling, skill in owned if _is_phrase(spelling)]
+
+    matches = {}
+    for name in wanted:
+        names = [name, *aliases.get(name, [])]
+        match = _match_by_name(names, by_name) or _match_by_phrase(name, phrases, embedder)
+        if match:
+            matches[name] = match
+    return matches
+
+
+def _match_by_name(names: Sequence[str], by_name: Mapping[str, Skill]) -> MatchedSkill | None:
+    """`names` holds the job skill first, then its aliases."""
+    for name in names:
+        for spelling in _spellings(name):
+            skill = by_name.get(_normalise(spelling))
+            if skill:
+                method = "exact" if name == names[0] else "alias"
+                return _matched_skill(names[0], name, skill, method)
+    return None
+
+
+def _match_by_phrase(
+    name: str, phrases: Sequence[tuple[str, Skill]], embedder: Embedder
+) -> MatchedSkill | None:
+    """Compare meanings, for phrases only: the model finds "Java" and "Python" nearly the same.
+
+    Aliases stay out of this. Each one more is a new chance of a loose match, such as "machine
+    vision", an alias of computer vision, with "machine learning".
+    """
+    wanted = [spelling for spelling in _spellings(name) if _is_phrase(spelling)]
+    if not wanted or not phrases:
+        return None
+    similarities = embedder.embed(wanted) @ embedder.embed([s for s, _ in phrases]).T
+    row, column = np.unravel_index(np.argmax(similarities), similarities.shape)
+    similarity = float(similarities[row, column])
+    if similarity < CONFIG.match_threshold:
+        return None
+    return _matched_skill(name, name, phrases[column][1], "phrase", similarity)
+
+
+def _matched_skill(
+    wanted: str, via: str, skill: Skill, method: MatchMethod, similarity: float | None = None
+) -> MatchedSkill:
+    evidence = best_evidence(skill)
+    return MatchedSkill(
+        skill=wanted,
+        matched_to=skill.name,
+        method=method,
+        alias=via if via != wanted else None,
+        similarity=None if similarity is None else round(similarity, 3),
+        quote=evidence.quote,
+        section=evidence.section,
+    )
+
+
+def _normalise(name: str) -> str:
+    """The form in which all names are compared: "Adobe Photoshop" and "photoshop" are equal.
+
+    Ignores case, spacing, dashes, slashes and end punctuation. C, C++ and C# stay apart.
+    """
+    plain = " ".join(SEPARATORS.split(name.casefold())).strip(" .,;:")
+    return " ".join(_core_words(plain))
+
+
+def _core_words(name: str) -> list[str]:
+    """Drop generic words at the end and a vendor at the start, but never the last word left."""
+    words = name.casefold().split()
+    while len(words) > 1 and words[-1] in GENERIC_ENDINGS:
+        words.pop()
+    return words[1:] if len(words) > 1 and words[0] in VENDORS else words
+
+
+def _is_phrase(name: str) -> bool:
+    """Count core words only, or "Java development" would be compared with "JavaScript tools"."""
+    return len(_core_words(name)) >= CONFIG.phrase_min_words
+
+
+def _spellings(name: str) -> list[str]:
+    """Split "Retrieval-Augmented Generation (RAG)", so that "RAG" alone is recognised too."""
+    parts = re.fullmatch(r"(.+?)\s*\((.+)\)", name)
+    if parts and any(part.isupper() for part in parts.groups()):
+        return [name, *parts.groups()]
+    return [name]
+
+
+def _skills_component(rubric: JobRubric, missing_must: int, missing_nice: int) -> float:
+    must, nice = len(rubric.must_have_skills), len(rubric.nice_to_have_skills)
+    if not must + nice:
+        return 1.0
+    matched = CONFIG.must_have_weight * (must - missing_must) + nice - missing_nice
+    return matched / (CONFIG.must_have_weight * must + nice)
+
+
+def _experience_component(years: float, required: float) -> float:
+    return min(years / required, 1.0) if required > 0 else 1.0
+
+
+def _education_component(level: EducationLevel, required: EducationLevel) -> float:
+    """A degree still being studied counts in full, because `level` is then that degree."""
+    if level >= required:
+        return 1.0
+    return CONFIG.one_level_below if level == required - 1 else 0.0
+
+
+def best_evidence(skill: Skill) -> Evidence:
+    """Prefer proof of use: work experience, then projects, then any list or other mention."""
+
+    def rank(evidence: Evidence) -> int:
+        if is_list_quote(evidence.quote):
+            return 2
+        return {"experience": 0, "projects": 1}.get(evidence.section, 2)
+
+    return min(skill.evidence, key=rank)
+
+
+def is_list_quote(quote: str) -> bool:
+    """Spot "Python, SQL, Excel", whatever section the model says it comes from."""
+    items = [len(item.split()) for item in re.split(r"[,;|·•]", quote.rpartition(":")[2])]
+    items = [words for words in items if words]
+    if len(items) < CONFIG.list_min_items:
+        return False
+    short = sum(words for words in items if words <= CONFIG.list_item_max_words)
+    return short / sum(items) >= CONFIG.list_min_share

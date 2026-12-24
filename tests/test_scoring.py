@@ -1,0 +1,371 @@
+from typing import Any
+
+import pytest
+
+from talentmatch.core import scoring
+from talentmatch.core.embeddings import Embedder
+from talentmatch.core.models import (
+    CandidateProfile,
+    EducationLevel,
+    Evidence,
+    JobRubric,
+    MatchResult,
+    PersonalInfo,
+    Section,
+    Skill,
+    Weights,
+)
+from talentmatch.core.scoring import best_evidence, inputs_hash, is_list_quote, label_for, score
+
+# Cosine similarity to "ledger keeping": 0.8 for "account books", 0.6 for "simple sums".
+# Any other text raises a KeyError, so these tests also prove that single words are never embedded.
+VECTORS = {
+    "ledger keeping": [1, 0, 0, 0],
+    "account books": [0.8, 0.6, 0, 0],
+    "simple sums": [0.6, 0, 0.8, 0],
+    "Retrieval (RAG)": [0, 0, 0, 1],
+    "Ledgers (triage)": [0, 0, 0, 1],
+}
+
+
+class FixedModel:
+    def embed(self, documents: list[str]) -> list[list[float]]:
+        return [VECTORS[text] for text in documents]
+
+
+EMBEDDER = Embedder(FixedModel)
+
+
+class OrthogonalModel:
+    """No two different texts are alike, so only the name rules can match."""
+
+    def __init__(self) -> None:
+        self._seen: list[str] = []
+
+    def embed(self, documents: list[str]) -> list[list[float]]:
+        self._seen += documents
+        return [[float(self._seen.index(text) == n) for n in range(9)] for text in documents]
+
+
+def skill(name: str, *, learning: bool = False, section: Section = "skills") -> Skill:
+    quote = Evidence(quote=f"Did {name}", section=section)
+    return Skill(name=name, evidence=[quote], learning=learning)
+
+
+def profile(*skills: Skill, **changes: Any) -> CandidateProfile:
+    personal = PersonalInfo(name=None, email=None, phone=None, links=[], location=None, colleges=[])
+    values = {
+        "personal": personal,
+        "skills": list(skills),
+        "total_years_experience": 0,
+        "education_level": EducationLevel.NONE,
+        "titles": [],
+        "summary": "",
+    }
+    return CandidateProfile(**values | changes)
+
+
+def rubric(must: list[str], nice: list[str] | None = None, **changes: Any) -> JobRubric:
+    values = {
+        "title": "Job",
+        "must_have_skills": must,
+        "nice_to_have_skills": nice or [],
+        "min_years_experience": 0,
+        "required_education_level": EducationLevel.NONE,
+        "location": None,
+        "deal_breakers": [],
+    }
+    return JobRubric(**values | changes)
+
+
+def test_a_full_match_scores_100() -> None:
+    result = score(profile(skill("triage")), rubric(["triage"]), Weights(), EMBEDDER)
+    assert (result.score, result.label, result.must_have_multiplier) == (100, "Apply", 1)
+    assert result.missing_must_have == result.missing_nice_to_have == []
+
+
+def test_a_similar_skill_matches_and_a_less_similar_one_does_not() -> None:
+    job = rubric(["ledger keeping"])
+    near = score(profile(skill("simple sums"), skill("account books")), job, Weights(), EMBEDDER)
+    assert [m.model_dump() for m in near.matched_skills] == [
+        {
+            "skill": "ledger keeping",
+            "matched_to": "account books",
+            "method": "phrase",
+            "alias": None,
+            "similarity": 0.8,
+            "quote": "Did account books",
+            "section": "skills",
+        }
+    ]
+    far = score(profile(skill("simple sums")), job, Weights(), EMBEDDER)
+    assert far.matched_skills == []
+    assert far.missing_must_have == ["ledger keeping"]
+
+
+def how(result: MatchResult) -> list[tuple[str, str, str, str | None]]:
+    return [(m.skill, m.matched_to, m.method, m.alias) for m in result.matched_skills]
+
+
+@pytest.mark.parametrize(
+    ("wanted", "owned"),
+    [
+        ("Front-end  Development", "front end development"),
+        ("CI/CD", "ci cd"),
+        ("Problem\u2011solving", "problem-solving"),
+        ("Triage.", "TRIAGE"),
+    ],
+)
+def test_spelling_differences_are_still_an_exact_match(wanted: str, owned: str) -> None:
+    result = score(profile(skill(owned)), rubric([wanted]), Weights(), EMBEDDER)
+    assert how(result) == [(wanted, owned, "exact", None)]
+    assert result.matched_skills[0].similarity is None
+
+
+@pytest.mark.parametrize(("wanted", "owned"), [("C", "C++"), ("C#", "C"), ("Java", "JavaScript")])
+def test_single_words_match_only_by_name(wanted: str, owned: str) -> None:
+    assert how(score(profile(skill(owned)), rubric([wanted]), Weights(), EMBEDDER)) == []
+
+
+def test_generic_words_do_not_make_a_phrase() -> None:
+    # The fixed model raises a KeyError if either name is embedded.
+    owned = profile(skill("JavaScript development"), skill("account books"))
+    assert how(score(owned, rubric(["Java development"]), Weights(), EMBEDDER)) == []
+    owned = profile(skill("JavaScript development"))
+    assert how(score(owned, rubric(["ledger keeping"]), Weights(), EMBEDDER)) == []
+
+
+def test_a_phrase_is_never_compared_with_a_single_word() -> None:
+    for wanted, owned in (("ledger keeping", "triage"), ("triage", "ledger keeping")):
+        assert how(score(profile(skill(owned)), rubric([wanted]), Weights(), EMBEDDER)) == []
+
+
+def test_an_alias_matches_by_name_and_is_recorded() -> None:
+    job = rubric(["spreadsheets"], skill_aliases={"spreadsheets": ["Tally", "MS Excel (EXCEL)"]})
+    result = score(profile(skill("excel")), job, Weights(), EMBEDDER)
+    assert how(result) == [("spreadsheets", "excel", "alias", "MS Excel (EXCEL)")]
+    assert result.missing_must_have == []
+
+
+def test_the_order_is_name_then_alias_then_phrase() -> None:
+    job = rubric(["ledger keeping"], skill_aliases={"ledger keeping": ["Tally"]})
+    books, tally, exact = skill("account books"), skill("Tally"), skill("Ledger Keeping")
+    for owned, expected in [
+        ([books, tally, exact], ("Ledger Keeping", "exact", None)),
+        ([books, tally], ("Tally", "alias", "Tally")),
+        ([books], ("account books", "phrase", None)),
+    ]:
+        assert how(score(profile(*owned), job, Weights(), EMBEDDER)) == [
+            ("ledger keeping", *expected)
+        ]
+
+
+@pytest.mark.parametrize("wanted", ["C++", "simple sums"])
+def test_an_alias_matches_only_by_name_never_by_similarity(wanted: str) -> None:
+    job = rubric([wanted], skill_aliases={wanted: ["ledger keeping"]})
+    assert how(score(profile(skill("account books")), job, Weights(), EMBEDDER)) == []
+    by_name = score(profile(skill("Ledger Keeping")), job, Weights(), EMBEDDER)
+    assert how(by_name) == [(wanted, "Ledger Keeping", "alias", "ledger keeping")]
+
+
+@pytest.mark.parametrize(
+    ("longer", "shorter"),
+    [
+        ("SQL databases", "SQL"),
+        ("React development", "React"),
+        ("Adobe Photoshop", "Photoshop"),
+        ("Python programming language", "python"),
+        ("Oracle Database", "Oracle"),
+        ("Apache Spark framework", "Spark"),
+        ("Front-end development", "front end"),
+    ],
+)
+def test_generic_endings_and_vendors_are_ignored_everywhere(longer: str, shorter: str) -> None:
+    for wanted, owned in ((longer, shorter), (shorter, longer)):
+        result = score(profile(skill(owned)), rubric([wanted]), Weights(), EMBEDDER)
+        assert how(result) == [(wanted, owned, "exact", None)]
+        job = rubric(["triage"], skill_aliases={"triage": [wanted]})
+        result = score(profile(skill(owned)), job, Weights(), EMBEDDER)
+        assert how(result) == [("triage", owned, "alias", wanted)]
+
+
+@pytest.mark.parametrize(
+    ("wanted", "owned"),
+    [
+        ("Java development", "JavaScript"),
+        ("Java development", "JavaScript development"),
+        ("Software", "Development"),
+        ("Software development", "Database programming"),
+        ("Google", "Microsoft"),
+        ("Google tools", "Microsoft tools"),
+        ("Tools for triage", "triage"),
+        ("Database design", "Database"),
+        ("Triage with Google", "triage"),
+    ],
+)
+def test_ignored_words_do_not_make_different_skills_equal(wanted: str, owned: str) -> None:
+    flat = Embedder(OrthogonalModel)
+    assert how(score(profile(skill(owned)), rubric([wanted]), Weights(), flat)) == []
+
+
+def test_a_learning_skill_overlaps_through_an_alias_too() -> None:
+    job = rubric(["spreadsheets"], skill_aliases={"spreadsheets": ["Excel"]})
+    result = score(profile(skill("Excel", learning=True)), job, Weights(), EMBEDDER)
+    assert (how(result), result.learning_overlap) == ([], ["spreadsheets"])
+
+
+def test_an_abbreviation_in_brackets_matches_on_its_own_on_either_side() -> None:
+    result = score(
+        profile(skill("account books"), skill("Retrieval (RAG)"), skill("triage")),
+        rubric(["triage", "RAG", "Retrieval", "ledger keeping"]),
+        Weights(),
+        EMBEDDER,
+    )
+    assert {m.skill: m.matched_to for m in result.matched_skills} == {
+        "triage": "triage",
+        "RAG": "Retrieval (RAG)",
+        "Retrieval": "Retrieval (RAG)",
+        "ledger keeping": "account books",
+    }
+    job = rubric(["ledger keeping", "Retrieval (RAG)"])
+    result = score(profile(skill("RAG")), job, Weights(), EMBEDDER)
+    assert [m.skill for m in result.matched_skills] == ["Retrieval (RAG)"]
+
+
+def test_other_words_in_brackets_do_not_match_on_their_own() -> None:
+    job = rubric(["triage"])
+    assert score(profile(skill("Ledgers (triage)")), job, Weights(), EMBEDDER).score < 50
+
+
+def test_must_haves_count_double_and_each_missing_one_costs_a_quarter() -> None:
+    job = rubric(["ledger keeping", "triage"], ["account books"])
+    result = score(profile(skill("triage")), job, Weights(), EMBEDDER)
+    assert result.components.skills == pytest.approx(2 / 5)
+    assert result.must_have_multiplier == 0.75
+    assert result.missing_must_have == ["ledger keeping"]
+    assert result.missing_nice_to_have == ["account books"]
+    assert result.score == pytest.approx(100 * (0.5 * 2 / 5 + 0.3 + 0.2) * 0.75)
+    nothing = score(profile(), job, Weights(), EMBEDDER)
+    assert nothing.must_have_multiplier == 0.75**2
+    assert nothing.score == round(100 * 0.5 * 0.75**2, 2)
+
+
+def test_a_missing_nice_to_have_brings_no_multiplier() -> None:
+    result = score(
+        profile(skill("triage")), rubric(["triage"], ["simple sums"]), Weights(), EMBEDDER
+    )
+    assert result.must_have_multiplier == 1
+    assert result.components.skills == pytest.approx(2 / 3)
+
+
+def test_a_job_without_skills_gives_the_full_component_and_says_so() -> None:
+    result = score(profile(), rubric([]), Weights(), EMBEDDER)
+    assert (result.components.skills, result.job_lists_no_skills, result.score) == (1, True, 100)
+    assert not score(profile(), rubric(["simple sums"]), Weights(), EMBEDDER).job_lists_no_skills
+
+
+def test_learning_skills_never_match_but_are_reported() -> None:
+    job = rubric(["ledger keeping"], ["triage"])
+    learner = profile(
+        skill("account books", learning=True), skill("triage", learning=True), skill("triage")
+    )
+    result = score(learner, job, Weights(), EMBEDDER)
+    assert [m.skill for m in result.matched_skills] == ["triage"]
+    assert result.missing_must_have == ["ledger keeping"]
+    assert result.learning_overlap == ["ledger keeping"]
+
+
+@pytest.mark.parametrize(
+    ("years", "required", "expected"), [(1, 4, 0.25), (4, 4, 1), (9, 4, 1), (0, 0, 1), (0, 2, 0)]
+)
+def test_experience(years: float, required: float, expected: float) -> None:
+    job = rubric([], min_years_experience=required)
+    result = score(profile(total_years_experience=years), job, Weights(), EMBEDDER)
+    assert result.components.experience == expected
+
+
+@pytest.mark.parametrize(
+    ("level", "required", "expected"),
+    [
+        (EducationLevel.BACHELOR, EducationLevel.BACHELOR, 1),
+        (EducationLevel.PHD, EducationLevel.BACHELOR, 1),
+        (EducationLevel.DIPLOMA, EducationLevel.BACHELOR, 0.5),
+        (EducationLevel.HIGH_SCHOOL, EducationLevel.BACHELOR, 0),
+        (EducationLevel.NONE, EducationLevel.NONE, 1),
+        (EducationLevel.NONE, EducationLevel.HIGH_SCHOOL, 0.5),
+    ],
+)
+def test_education(level: EducationLevel, required: EducationLevel, expected: float) -> None:
+    job = rubric([], required_education_level=required)
+    result = score(profile(education_level=level), job, Weights(), EMBEDDER)
+    assert result.components.education == expected
+
+
+def test_a_degree_in_progress_counts_in_full_and_is_passed_on() -> None:
+    student = profile(education_level=EducationLevel.BACHELOR, education_in_progress=True)
+    job = rubric([], required_education_level=EducationLevel.BACHELOR)
+    result = score(student, job, Weights(), EMBEDDER)
+    assert result.components.education == 1
+    assert result.education_in_progress
+
+
+@pytest.mark.parametrize(
+    ("total", "label"),
+    [(100, "Apply"), (75, "Apply"), (74.99, "Stretch"), (50, "Stretch"), (49.99, "Skip")],
+)
+def test_label_boundaries(total: float, label: str) -> None:
+    assert label_for(total) == label
+
+
+def test_weights_are_normalised_before_use() -> None:
+    job = rubric(["triage"], min_years_experience=1)
+    result = score(
+        profile(skill("triage")), job, Weights(skills=2, experience=1, education=1), EMBEDDER
+    )
+    assert result.score == 75
+
+
+def test_the_best_quote_shows_use_rather_than_a_list() -> None:
+    course = Evidence(quote="Python, Advanced Python, OOP, NumPy, and Flask", section="projects")
+    listed = Evidence(quote="Programming: Python", section="skills")
+    project = Evidence(quote="Built a pricing model in Python", section="projects")
+    work = Evidence(quote="Wrote Python reports for the bank", section="experience")
+    for evidence, best in [
+        ([listed, course, project, work], work),
+        ([listed, course, project], project),
+        ([listed, course], listed),
+    ]:
+        assert best_evidence(Skill(name="Python", evidence=evidence)) == best
+
+
+@pytest.mark.parametrize(
+    ("quote", "expected"),
+    [
+        ("Python, Advanced Python, OOP, NumPy, and Flask fundamentals.", True),
+        ("Tools: Excel; Tally; QuickBooks", True),
+        ("Applied AI · Generative AI · AI Agents", True),
+        ("Explored predictive modelling and evaluated performance using MSE, MAE, and R².", False),
+        ("Investigated pricing in Python, room type, and availability patterns", False),
+        ("Gave wound care to 20 patients a day", False),
+        ("Built it with Flask, SQL", False),
+        ("", False),
+    ],
+)
+def test_list_quotes_are_recognised(quote: str, expected: bool) -> None:
+    assert is_list_quote(quote) is expected
+
+
+def test_the_hash_changes_with_every_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    person, job = profile(skill("triage")), rubric(["triage"])
+    first = inputs_hash(person, job, Weights())
+    assert first == inputs_hash(person.model_copy(deep=True), job, Weights())
+    assert first == score(person, job, Weights(), EMBEDDER).inputs_hash
+    others = [
+        inputs_hash(person, job, Weights(skills=0.6, experience=0.2)),
+        inputs_hash(profile(skill("simple sums")), job, Weights()),
+        inputs_hash(person, rubric(["simple sums"]), Weights()),
+        inputs_hash(person, rubric(["triage"], skill_aliases={"triage": ["ESI"]}), Weights()),
+    ]
+    monkeypatch.setattr(scoring, "SCORING_VERSION", "test")
+    others.append(inputs_hash(person, job, Weights()))
+    assert len({first, *others}) == 6

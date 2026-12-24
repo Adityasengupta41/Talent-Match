@@ -6,7 +6,16 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Section = Literal["skills", "projects", "experience", "education", "summary", "other"]
+Section = Literal[
+    "skills",
+    "projects",
+    "experience",
+    "education",
+    "courses",
+    "certifications",
+    "summary",
+    "other",
+]
 
 
 class Evidence(BaseModel):
@@ -60,6 +69,8 @@ class JobRubric(BaseModel):
     required_education_level: EducationLevel
     location: str | None
     deal_breakers: list[str]  # shown to the recruiter, not scored
+    # Skill to other names for it, or tools that prove it: "spreadsheets" to "Excel".
+    skill_aliases: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class Weights(BaseModel):
@@ -82,3 +93,39 @@ class Weights(BaseModel):
             for name in ("skills", "experience", "education"):
                 object.__setattr__(self, name, getattr(self, name) / total)
         return self
+
+
+Label = Literal["Apply", "Stretch", "Skip"]
+MatchMethod = Literal["exact", "alias", "phrase"]
+
+
+class MatchedSkill(BaseModel):
+    skill: str  # as the job names it
+    matched_to: str  # as the candidate names it
+    method: MatchMethod
+    alias: str | None  # the alias that matched, if the job's own wording did not
+    similarity: float | None  # only for phrase matches
+    quote: str
+    section: Section
+
+
+class ComponentScores(BaseModel):
+    """Each from 0 to 1, before the weights."""
+
+    skills: float
+    experience: float
+    education: float
+
+
+class MatchResult(BaseModel):
+    score: float  # 0-100
+    label: Label
+    components: ComponentScores
+    must_have_multiplier: float
+    matched_skills: list[MatchedSkill]
+    missing_must_have: list[str]
+    missing_nice_to_have: list[str]
+    learning_overlap: list[str]  # job skills the candidate is only learning; still missing
+    job_lists_no_skills: bool  # the skills component is then 1.0 for everyone
+    education_in_progress: bool
+    inputs_hash: str
