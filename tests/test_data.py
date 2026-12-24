@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -6,8 +7,9 @@ from fakes import FakeSupabase, MemorySupabase
 from samples import make_profile, make_rubric
 from supabase import PostgrestAPIError
 
+from talentmatch.core.models import Weights
 from talentmatch.db.client import CLIENT_KEY, current_user, sign_in
-from talentmatch.db.data import Data, DataError
+from talentmatch.db.data import Data, DataError, JobDraft
 
 
 def logged_in(role: str) -> dict[str, Any]:
@@ -169,6 +171,54 @@ def test_a_recruiter_cannot_use_candidate_methods(call: tuple[Any, ...]) -> None
     data, _ = make_data("recruiter")
     with pytest.raises(PermissionError, match="Only a candidate"):
         getattr(data, call[0])(*call[1:])
+
+
+DRAFT = JobDraft("Nurse", "", "Kolkata", "We need triage.", make_rubric(["triage"]), Weights())
+RECRUITER_CALLS = [
+    ("my_jobs",),
+    ("create_job", DRAFT),
+    ("update_job", "job", DRAFT),
+    ("set_job_open", "job", False),
+]
+
+
+@pytest.mark.parametrize("call", RECRUITER_CALLS, ids=lambda call: call[0])
+def test_a_candidate_cannot_use_recruiter_methods(call: tuple[Any, ...]) -> None:
+    data, db = make_data("candidate")
+    with pytest.raises(PermissionError, match="Only a recruiter"):
+        getattr(data, call[0])(*call[1:])
+    assert db.writes == []
+
+
+def test_a_job_is_created_listed_and_updated() -> None:
+    data, db = make_data("recruiter")
+    job_id = data.create_job(DRAFT)
+    assert "recruiter_id" not in db.writes[0][1][0]  # the database takes it from the login
+    for _ in range(2):
+        db.tables["matches"].append({"job_id": job_id})
+    newer = data.create_job(replace(DRAFT, title="Surgeon"))
+    data.update_job(job_id, replace(DRAFT, title="Staff Nurse"))
+    data.set_job_open(job_id, False)
+    jobs = data.my_jobs()
+    assert [(job.id, job.title, job.is_open, job.candidates) for job in jobs] == [
+        (newer, "Surgeon", True, 0),
+        (job_id, "Staff Nurse", False, 2),
+    ]
+    assert jobs[1].rubric == DRAFT.rubric
+
+
+def test_another_recruiters_job_cannot_be_changed() -> None:
+    data, db = make_data("recruiter")
+    job_id = data.create_job(DRAFT)
+    db.tables["jobs"][0]["recruiter_id"] = "someone-else"
+    for change in (
+        lambda: data.update_job(job_id, replace(DRAFT, title="Taken")),
+        lambda: data.set_job_open(job_id, False),
+    ):
+        with pytest.raises(DataError, match="not found among your jobs"):
+            change()
+    assert db.tables["jobs"][0]["title"] == "Nurse"
+    assert data.my_jobs() == []
 
 
 def test_applying_twice_makes_one_application() -> None:

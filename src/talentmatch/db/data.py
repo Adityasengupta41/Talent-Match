@@ -8,6 +8,7 @@ import logging
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from pydantic import ValidationError
@@ -68,6 +69,32 @@ class MyMatch:
     missing_nice_to_have: list[str]
     tip: str
     inputs_hash: str | None
+
+
+@dataclass(frozen=True)
+class JobDraft:
+    """What a recruiter fills in for a job."""
+
+    title: str
+    company: str
+    location: str
+    raw_jd: str
+    rubric: JobRubric
+    weights: Weights
+
+
+@dataclass(frozen=True)
+class MyJob:
+    id: str
+    title: str
+    company: str
+    location: str
+    raw_jd: str
+    rubric: JobRubric | None
+    weights: Weights
+    is_open: bool
+    created_at: datetime
+    candidates: int  # scored applicants and bulk uploads
 
 
 class Data:
@@ -214,6 +241,41 @@ class Data:
         query = self._client.table("applications").delete().eq("candidate_id", self.user.id)
         _run(query.eq("job_id", job_id).execute)
 
+    def my_jobs(self) -> list[MyJob]:
+        """Return my jobs, newest first."""
+        self.require_role("recruiter")
+        rows = _run(
+            self._client.table("jobs")
+            .select(
+                "id, title, company, location, raw_jd, rubric, weights, is_open, created_at, "
+                "matches(count)"
+            )
+            .eq("recruiter_id", self.user.id)
+            .order("created_at", desc=True)
+            .execute
+        )
+        return _readable(rows, _my_job)
+
+    def create_job(self, draft: JobDraft) -> str:
+        """Post an open job and return its id."""
+        self.require_role("recruiter")
+        # The database fills in the recruiter from the login.
+        return _run(self._client.table("jobs").insert(_job_row(draft)).execute)[0]["id"]
+
+    def update_job(self, job_id: str, draft: JobDraft) -> None:
+        self.require_role("recruiter")
+        self._update_own_job(job_id, _job_row(draft))
+
+    def set_job_open(self, job_id: str, is_open: bool) -> None:
+        self.require_role("recruiter")
+        self._update_own_job(job_id, {"is_open": is_open})
+
+    def _update_own_job(self, job_id: str, values: dict[str, Any]) -> None:
+        query = self._client.table("jobs").update(values).eq("id", job_id)
+        # Row-level security hides a refused update as "no rows changed".
+        if not _run(query.eq("recruiter_id", self.user.id).execute):
+            raise DataError("This job was not found among your jobs.")
+
     def _upload(self, data: bytes, ext: str) -> str:
         """Store a file in the user's own folder and return its path."""
         path = f"{self.user.id}/{uuid.uuid4()}.{ext}"
@@ -294,6 +356,32 @@ def _open_job(row: dict[str, Any]) -> OpenJob:
         rubric=JobRubric.model_validate(row["rubric"]),
         weights=Weights.model_validate(row["weights"]),
     )
+
+
+def _my_job(row: dict[str, Any]) -> MyJob:
+    return MyJob(
+        id=row["id"],
+        title=row["title"],
+        company=row["company"] or "",
+        location=row["location"] or "",
+        raw_jd=row["raw_jd"],
+        rubric=JobRubric.model_validate(row["rubric"]) if row["rubric"] else None,
+        weights=Weights.model_validate(row["weights"]),
+        is_open=row["is_open"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        candidates=row["matches"][0]["count"],
+    )
+
+
+def _job_row(draft: JobDraft) -> dict[str, Any]:
+    return {
+        "title": draft.title,
+        "company": draft.company,
+        "location": draft.location,
+        "raw_jd": draft.raw_jd,
+        "rubric": draft.rubric.model_dump(mode="json"),
+        "weights": draft.weights.model_dump(mode="json"),
+    }
 
 
 def _my_match(row: dict[str, Any]) -> MyMatch:

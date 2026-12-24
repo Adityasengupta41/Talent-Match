@@ -20,7 +20,7 @@ from talentmatch.core.llm import (
     write_verdicts,
 )
 from talentmatch.core.models import CandidateProfile, JobRubric, MatchResult, Weights
-from talentmatch.core.parsing import parse_resume
+from talentmatch.core.parsing import parse_job, parse_resume
 from talentmatch.core.scoring import inputs_hash, score
 from talentmatch.db.admin import (
     AdminRepo,
@@ -109,6 +109,10 @@ class Pipeline:
             profile = parse_resume(extracted.text, self._llm)
         embedding = self._embedder.embed([profile_text(profile)])[0].tolist()
         self._repo.save_parsed(resume_id, extracted.text, profile, embedding)
+
+    def draft_rubric(self, jd_text: str) -> JobRubric:
+        """Read a job description. Raises ParseFailed, with a plain message, if that fails."""
+        return parse_job(jd_text, self._llm)
 
     def score_resume(self, resume_id: str) -> None:
         """Score one resume against every open job, and write tips for its best ones."""

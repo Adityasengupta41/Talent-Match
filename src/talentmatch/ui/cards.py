@@ -8,6 +8,7 @@ from html import escape
 
 from talentmatch.core.models import CandidateProfile, EducationLevel, Evidence, MatchedSkill
 from talentmatch.core.scoring import years_of_experience
+from talentmatch.db.data import MyJob
 from talentmatch.ui.job_list import RankedJob
 
 EDUCATION_NAMES = {
@@ -99,3 +100,15 @@ def missing_rows(must_have: Iterable[str], nice_to_have: Iterable[str]) -> str:
     must = [chip(name, "must") for name in must_have]
     nice = [chip(name, "nice") for name in nice_to_have]
     return chip_row("Missing must-haves", must) + chip_row("Missing nice-to-haves", nice)
+
+
+def my_job_card(job: MyJob) -> str:
+    place = " · ".join(part for part in (job.company, job.location) if part)
+    state = "open" if job.is_open else "closed"
+    people = f"{job.candidates} candidate{'' if job.candidates == 1 else 's'}"
+    return (
+        f'<div class="card-head"><div><h3>{escape(job.title)}</h3>'
+        f'<span class="muted">{escape(place)}</span></div>'
+        f'<div class="card-score"><span class="badge-{state}">{state.capitalize()}</span><br>'
+        f"<small>{people} · {job.created_at:%d %b %Y}</small></div></div>"
+    )

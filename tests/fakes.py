@@ -234,6 +234,7 @@ class MemorySupabase:
         self.writes: list[tuple[str, list[dict[str, Any]]]] = []
         self.downloads: list[str] = []
         self.error: Exception | None = None
+        self.user_id = "id-of-asha@example.com"  # who `auth.uid()` is in the real database
         self.now = datetime(2026, 12, 24, tzinfo=UTC)
         self.storage = SimpleNamespace(from_=lambda bucket: self)
         self._numbers = itertools.count(1)
@@ -249,7 +250,7 @@ class MemorySupabase:
         if table == "resumes":
             row |= {"raw_text": None, "parsed": None, "embedding": None}
         elif table == "jobs":
-            row |= {"is_open": True, "blind_mode": False}
+            row |= {"is_open": True, "blind_mode": False, "recruiter_id": self.user_id}
         elif table == "matches":
             row |= {"status": "new", "revealed_at": None}
         return row

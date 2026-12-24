@@ -14,7 +14,7 @@ CSS = """
 .card h3, .card-head h3 { margin: 0 0 0.35rem; padding: 0; font-size: 1.15rem; }
 .card p { margin: 0; color: #aab3c5; }
 .muted { color: #aab3c5; font-size: 0.9rem; }
-.badge-apply, .badge-stretch, .badge-skip, .tag {
+.badge-apply, .badge-stretch, .badge-skip, .badge-open, .badge-closed, .tag {
     display: inline-block;
     border-radius: 999px;
     padding: 0.15rem 0.7rem;
@@ -49,6 +49,8 @@ CSS = """
 .chip-nice { background: #33290f; border-color: #6b5417; color: #fde68a; }
 .quote { margin: 0.35rem 0; color: #e8ebf2; font-style: italic; }
 .quote span { display: block; color: #aab3c5; font-size: 0.75rem; font-style: normal; }
+.badge-open { background: #12372a; color: #6ee7a8; }
+.badge-closed { background: #2c3442; color: #c3cad8; }
 .note { border-left: 3px solid #6d8bff; padding: 0.1rem 0 0.1rem 0.8rem; margin-top: 0.9rem; }
 .bars { display: grid; gap: 0.35rem; margin-top: 0.8rem; font-size: 0.85rem; }
 .bars div { display: grid; grid-template-columns: 6rem 1fr 3rem; gap: 0.6rem; align-items: center; }

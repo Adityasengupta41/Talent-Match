@@ -22,7 +22,7 @@ from talentmatch.core.models import (
     PersonalInfo,
     Skill,
 )
-from talentmatch.core.parsing import ParseFailed
+from talentmatch.core.parsing import JobReply, ParseFailed
 from talentmatch.core.pipeline import TOP_TIPS, TOP_VERDICTS, Pipeline
 from talentmatch.db.admin import AdminRepo
 from talentmatch.db.client import DataError
@@ -42,6 +42,7 @@ class BatchLLM:
         self.error: Exception | None = None
         self.schemas: list[str] = []
         self.prompts: list[str] = []
+        self.rubric: dict[str, Any] = {"title": "", "skills": []}
 
     def complete_json(self, system: str, user: str, schema: type[BaseModel]) -> BaseModel:
         self.schemas.append(schema.__name__)
@@ -52,6 +53,20 @@ class BatchLLM:
             call = len(self.schemas)
             notes = [{"item": n, "text": f"Text {n} of call {call}."} for n in range(1, 11)]
             return schema.model_validate({"notes": notes})
+        if schema is JobReply:
+            skills = [{"name": n, "is_tool": False, "aliases": []} for n in self.rubric["skills"]]
+            return schema.model_validate(
+                {
+                    "title": self.rubric["title"],
+                    "must_have_skills": skills,
+                    "nice_to_have_skills": [],
+                    "min_years_experience": 1,
+                    "internships_count": False,
+                    "required_education_level": "bachelor",
+                    "location": None,
+                    "deal_breakers": [],
+                }
+            )
         personal = {"name": None, "email": None, "phone": None, "location": None}
         skill = {"name": "triage", "evidence": [{"quote": "triage", "section": "experience"}]}
         return schema.model_validate(
